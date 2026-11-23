@@ -1,5 +1,5 @@
 use crate::{
-    agents,
+    agents, claude,
     protocol::{self, AgentState, Frame, Input, Launch, MouseTracking, SessionInfo, Size},
 };
 use anyhow::{Context, Result, ensure};
@@ -36,6 +36,7 @@ struct Terminal {
     revision: u64,
     last_output: Option<Instant>,
     detected_agent: Option<&'static str>,
+    observed: Option<AgentState>,
     reported: Option<AgentState>,
     exit_code: Option<u32>,
     closed: bool,
@@ -71,6 +72,7 @@ impl Session {
             revision: 0,
             last_output: None,
             detected_agent: None,
+            observed: None,
             reported: None,
             exit_code: None,
             closed: false,
@@ -138,6 +140,11 @@ impl Session {
             format!("Exited ({code})")
         } else if let Some(state) = terminal.reported {
             state.label().to_string()
+        } else if terminal.detected_agent == Some(agents::CLAUDE_CODE) {
+            terminal.observed
+                .or_else(|| claude::screen_state(terminal.parser.screen()))
+                .map_or("Running", AgentState::label)
+                .into()
         } else if agent.is_none() {
             "Ready".into()
         } else if terminal.last_output.is_some_and(|last| last.elapsed() < Duration::from_secs(3)) {
@@ -162,8 +169,10 @@ impl Session {
         self.terminal.lock().unwrap().reported = Some(state);
     }
 
-    pub fn detect(&self, agent: Option<&'static str>) {
-        self.terminal.lock().unwrap().detected_agent = agent;
+    pub fn detect(&self, agent: Option<&'static str>, state: Option<AgentState>) {
+        let mut terminal = self.terminal.lock().unwrap();
+        terminal.detected_agent = agent;
+        terminal.observed = state;
     }
 
     pub fn pid(&self) -> Option<u32> {

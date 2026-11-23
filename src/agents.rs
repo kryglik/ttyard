@@ -3,6 +3,8 @@ use serde_json::{Map, json};
 use std::{collections::HashMap, ffi::OsStr};
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+pub const CLAUDE_CODE: &str = "Claude Code";
+
 pub fn agent_name(command: &str) -> Option<&'static str> {
     let mut components = command.rsplit(['/', '\\']);
     let name = components.next()?.to_ascii_lowercase();
@@ -11,7 +13,7 @@ pub fn agent_name(command: &str) -> Option<&'static str> {
         .filter(|(_, extension)| matches!(*extension, "exe" | "cmd" | "ps1" | "js" | "mjs" | "py"))
         .map_or(name.as_str(), |(stem, _)| stem);
     match stem {
-        "claude" | "claude-code" => Some("Claude Code"),
+        "claude" | "claude-code" => Some(CLAUDE_CODE),
         "codex" => Some("Codex"),
         "gemini" | "gemini-cli" => Some("Gemini CLI"),
         "opencode" => Some("OpenCode"),
@@ -23,7 +25,7 @@ pub fn agent_name(command: &str) -> Option<&'static str> {
             && components.next().is_some_and(|part| part.eq_ignore_ascii_case("versions"))
             && components.next().is_some_and(|part| part.eq_ignore_ascii_case("claude")) =>
         {
-            Some("Claude Code")
+            Some(CLAUDE_CODE)
         }
         _ => None,
     }
@@ -39,7 +41,7 @@ fn is_version_name(name: &str) -> bool {
 pub fn claude_command(mut args: Vec<String>) -> Result<Vec<String>> {
     ensure!(
         !args.iter().any(|arg| arg == "--settings" || arg.starts_with("--settings=")),
-        "use ty new NAME -- claude --settings ... to provide your own settings file"
+        "use yd new NAME -- claude --settings ... to provide your own settings file"
     );
     let events = [
         ("SessionStart", "", "idle"),
@@ -81,8 +83,18 @@ pub struct AgentProcesses {
     system: Option<System>,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct DetectedAgent {
+    pub name: &'static str,
+    pub pid: u32,
+    pub start_time: u64,
+}
+
 impl AgentProcesses {
-    pub fn detect(&mut self, roots: &[u32]) -> HashMap<u32, &'static str> {
+    pub fn detect(&mut self, roots: &[u32]) -> HashMap<u32, DetectedAgent> {
+        if roots.is_empty() {
+            return HashMap::new();
+        }
         if self.system.is_none() {
             self.system = System::new().ok();
         }
@@ -141,8 +153,16 @@ impl AgentProcesses {
         trees
             .into_iter()
             .filter_map(|(root, pids)| {
-                let agent = pids.iter().filter_map(|pid| system.process(*pid)).find_map(process_agent)?;
-                Some((root, agent))
+                pids.into_iter()
+                    .filter_map(|pid| system.process(pid))
+                    .find_map(|process| {
+                        let agent = DetectedAgent {
+                            name: process_agent(process)?,
+                            pid: process.pid().as_u32(),
+                            start_time: process.start_time(),
+                        };
+                        Some((root, agent))
+                    })
             })
             .collect()
     }
@@ -174,7 +194,7 @@ fn script_agent(script: &OsStr) -> Option<&'static str> {
     let path = script.to_str()?.replace('\\', "/").to_ascii_lowercase();
     agent_name(&path).or_else(|| {
         [
-            ("/@anthropic-ai/claude-code/", "Claude Code"),
+            ("/@anthropic-ai/claude-code/", CLAUDE_CODE),
             ("/@openai/codex/", "Codex"),
             ("/@google/gemini-cli/", "Gemini CLI"),
             ("/@github/copilot/", "GitHub Copilot"),

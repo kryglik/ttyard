@@ -51,7 +51,7 @@ pub struct Launch {
     pub size: Size,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum AgentState {
     Idle,
     Working,

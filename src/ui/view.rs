@@ -1,5 +1,8 @@
 use super::Dashboard;
-use crate::protocol::{SessionInfo, Size};
+use crate::{
+    agents::CLAUDE_CODE,
+    protocol::{SessionInfo, Size},
+};
 use ratatui::{
     Frame,
     layout::{Position, Rect},
@@ -144,11 +147,13 @@ fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
         "Error" => Color::Red,
         _ => Color::Gray,
     };
-    let mut details = vec![Span::styled(label, Style::new().fg(color))];
-    if let Some(agent) = &session.agent {
-        details.push(Span::styled(" · ", Style::new().fg(Color::DarkGray)));
-        details.push(Span::styled(agent, Style::new().fg(Color::Gray)));
-    }
+    let status = Span::styled(label, Style::new().fg(color));
+    let separator = Span::styled(" · ", Style::new().fg(Color::DarkGray));
+    let details = match session.agent.as_deref() {
+        Some(CLAUDE_CODE) if !session.exited => vec![Span::raw("Claude"), separator, status],
+        Some(agent) => vec![status, separator, Span::styled(agent, Style::new().fg(Color::Gray))],
+        None => vec![status],
+    };
     let item = ListItem::new(vec![
         Line::styled(&session.name, Style::new().fg(Color::White)),
         Line::from(details),
@@ -224,6 +229,27 @@ mod tests {
         assert_eq!(buffer[(0, 0)].symbol(), "T");
         assert_eq!(buffer[(13, 0)].symbol(), "h");
         assert_eq!(buffer[(13, 0)].fg, Color::Indexed(1));
+    }
+
+    #[test]
+    fn sidebar_item_shows_claude_and_its_status() {
+        let session = SessionInfo {
+            name: "project".to_string(),
+            agent: Some(CLAUDE_CODE.to_string()),
+            status: "Waiting for you".to_string(),
+            attached: false,
+            exited: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(20, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(List::new([session_item(&session, false)]), frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let status: String = (0..20).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert_eq!(status.trim_end(), "Claude · Waiting");
+        assert_eq!(buffer[(9, 1)].fg, Color::Yellow);
     }
 
     #[test]

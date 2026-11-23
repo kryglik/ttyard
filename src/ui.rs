@@ -33,7 +33,7 @@ impl Terminal {
     fn enter() -> Result<Self> {
         ensure!(
             io::stdin().is_terminal() && io::stdout().is_terminal(),
-            "this command needs an interactive terminal. Use ty ls or ty peek for text output"
+            "this command needs an interactive terminal. Use yd ls or yd peek for text output"
         );
         terminal::enable_raw_mode()?;
         let guard = Self;

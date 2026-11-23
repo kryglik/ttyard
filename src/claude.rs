@@ -1,0 +1,282 @@
+use crate::{
+    agents::{CLAUDE_CODE, DetectedAgent},
+    protocol::AgentState,
+};
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    env,
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const QUERY_INTERVAL: Duration = Duration::from_secs(3);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+const QUERY_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_RESPONSE: u64 = 1024 * 1024;
+
+#[derive(Default)]
+pub struct StatusMonitor {
+    query: Option<StatusQuery>,
+    next_query: Option<Instant>,
+    states: HashMap<DetectedAgent, AgentState>,
+}
+
+impl StatusMonitor {
+    pub fn update(&mut self, agents: &HashMap<u32, DetectedAgent>, state_dir: &Path) {
+        if !agents.values().any(|agent| agent.name == CLAUDE_CODE) {
+            self.query = None;
+            self.states.clear();
+            return;
+        }
+
+        if let Some(mut query) = self.query.take() {
+            let result = query.child.try_wait();
+            if matches!(result, Ok(None)) && Instant::now() < query.deadline {
+                self.query = Some(query);
+                return;
+            }
+            let states = result
+                .ok()
+                .flatten()
+                .filter(|status| status.success())
+                .and_then(|_| query.read().ok());
+            let delay = if states.is_some() {
+                QUERY_INTERVAL
+            } else {
+                QUERY_BACKOFF
+            };
+            self.states = states.unwrap_or_default();
+            self.next_query = Some(Instant::now() + delay);
+        } else if self.next_query.is_none_or(|time| Instant::now() >= time) {
+            self.query = StatusQuery::start(agents, state_dir).ok();
+            self.next_query = Some(Instant::now() + QUERY_BACKOFF);
+        }
+    }
+
+    pub fn state(&self, agent: DetectedAgent) -> Option<AgentState> {
+        self.states.get(&agent).copied()
+    }
+}
+
+struct StatusQuery {
+    child: Child,
+    output: File,
+    agents: Vec<DetectedAgent>,
+    deadline: Instant,
+}
+
+impl StatusQuery {
+    fn start(agents: &HashMap<u32, DetectedAgent>, state_dir: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        let names = ["claude.exe", "claude.cmd", "claude.bat"];
+        #[cfg(unix)]
+        let names = ["claude"];
+        let paths = env::var_os("PATH").unwrap_or_default();
+        let program = env::split_paths(&paths)
+            .filter(|dir| dir.is_absolute())
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .find(|path| path.is_file())
+            .context("find Claude on PATH")?;
+
+        // Anonymous output avoids blocking the process watcher on a full pipe.
+        let output = tempfile::tempfile()?;
+        let mut command = Command::new(program);
+        command
+            .args(["agents", "--json"])
+            .current_dir(state_dir)
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .stdin(Stdio::null())
+            .stdout(output.try_clone()?)
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        Ok(Self {
+            child: command.spawn()?,
+            output,
+            agents: agents
+                .values()
+                .copied()
+                .filter(|agent| agent.name == CLAUDE_CODE)
+                .collect(),
+            deadline: Instant::now() + QUERY_TIMEOUT,
+        })
+    }
+
+    fn read(&mut self) -> Result<HashMap<DetectedAgent, AgentState>> {
+        self.output.seek(SeekFrom::Start(0))?;
+        read_states(
+            BufReader::new((&mut self.output).take(MAX_RESPONSE)),
+            &self.agents,
+        )
+    }
+}
+
+impl Drop for StatusQuery {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ListedSession {
+    pid: Option<u32>,
+    status: Option<String>,
+}
+
+fn read_states(
+    reader: impl Read,
+    agents: &[DetectedAgent],
+) -> Result<HashMap<DetectedAgent, AgentState>> {
+    let listed: Vec<ListedSession> = serde_json::from_reader(reader)?;
+    let by_pid: HashMap<_, _> = listed
+        .into_iter()
+        .filter_map(|session| {
+            let state = match session.status.as_deref()? {
+                "busy" => AgentState::Working,
+                "waiting" => AgentState::Waiting,
+                "idle" => AgentState::Idle,
+                _ => return None,
+            };
+            Some((session.pid?, state))
+        })
+        .collect();
+    Ok(agents
+        .iter()
+        .filter_map(|agent| Some((*agent, *by_pid.get(&agent.pid)?)))
+        .collect())
+}
+
+pub fn screen_state(screen: &vt100::Screen) -> Option<AgentState> {
+    let contents = screen.contents();
+    let lines: Vec<_> = contents
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(20)
+        .collect();
+    let mut prompt = false;
+    let mut choice = false;
+    let mut dialog = false;
+    let mut selector = false;
+    let mut working = false;
+    let mut footer = false;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(selected) = line.strip_prefix('❯') {
+            prompt = true;
+            choice |= selected
+                .trim_start()
+                .split_once('.')
+                .is_some_and(|(number, _)| {
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                });
+        }
+        dialog |= line.starts_with("Choose the text style")
+            || line.starts_with("Select login method")
+            || line.starts_with("Do you want to proceed?")
+            || line.starts_with("Would you like to proceed?")
+            || line.contains("trust this folder");
+        if index < 8 {
+            working |= line.ends_with("esc to interrupt") || line.ends_with("esc to interrupt)");
+            footer |= line.ends_with("? for shortcuts") || line.contains("(shift+tab to cycle)");
+            selector |= line.contains("Enter to select") && line.contains("Esc to cancel");
+        }
+    }
+    let input_box = lines[..lines.len().min(8)].windows(3).any(|rows| {
+        rows[0].starts_with("──") && rows[1].starts_with('❯') && rows[2].starts_with("──")
+    });
+    if (choice && dialog) || (prompt && selector) {
+        Some(AgentState::Waiting)
+    } else if prompt && working {
+        Some(AgentState::Working)
+    } else if input_box || (prompt && footer) {
+        Some(AgentState::Idle)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_reported_status_for_only_the_detected_processes() {
+        let agents = [47, 48, 49, 50].map(|pid| DetectedAgent {
+            name: CLAUDE_CODE,
+            pid,
+            start_time: 1,
+        });
+        let states = read_states(
+            br#"[
+                {"pid":47,"status":"waiting","waitingFor":"permission prompt"},
+                {"pid":48,"status":"busy"},
+                {"pid":49,"status":"idle"},
+                {"pid":50,"status":"unknown"},
+                {"pid":51,"status":"idle"},
+                {"kind":"background","state":"done"}
+            ]"#
+            .as_slice(),
+            &agents,
+        )
+        .unwrap();
+        assert_eq!(states.len(), 3);
+        assert_eq!(states.get(&agents[0]), Some(&AgentState::Waiting));
+        assert_eq!(states.get(&agents[1]), Some(&AgentState::Working));
+        assert_eq!(states.get(&agents[2]), Some(&AgentState::Idle));
+        let replaced = DetectedAgent {
+            start_time: 2,
+            ..agents[0]
+        };
+        assert_eq!(states.get(&replaced), None);
+        assert!(read_states(b"invalid".as_slice(), &agents).is_err());
+    }
+
+    #[test]
+    fn recognizes_activity_in_older_claude_screens() {
+        let cases = [
+            (
+                "✻ Thinking… (esc to interrupt)\r\n──────────\r\n❯\r\n──────────",
+                Some(AgentState::Working),
+            ),
+            (
+                "Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n",
+                Some(AgentState::Waiting),
+            ),
+            (
+                "Choose the text style that looks best with your terminal\r\n❯ 1. Dark mode",
+                Some(AgentState::Waiting),
+            ),
+            (
+                "❯ Use a local checkout\r\n  Enter to select · Esc to cancel",
+                Some(AgentState::Waiting),
+            ),
+            (
+                "──────────\r\n❯\r\n──────────\r\n  ? for shortcuts",
+                Some(AgentState::Idle),
+            ),
+            (
+                "──────────\r\n❯ text in the composer\r\n──────────",
+                Some(AgentState::Idle),
+            ),
+            ("Installing dependencies…", None),
+        ];
+        for (text, expected) in cases {
+            let mut parser = vt100::Parser::default();
+            parser.process(text.as_bytes());
+            assert_eq!(screen_state(parser.screen()), expected, "{text:?}");
+        }
+    }
+}

@@ -12,12 +12,12 @@ struct TestServer {
 
 impl TestServer {
     fn command(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_ty"))
+        Command::new(env!("CARGO_BIN_EXE_yd"))
             .args(args)
             .env("SHELLKEEP_STATE_DIR", self.state.path())
             .env("SHELLKEEP_TEST_CONTINUE", self.signal_path())
             .output()
-            .expect("run ty")
+            .expect("run yd")
     }
 
     fn run(&self, args: &[&str]) -> String {

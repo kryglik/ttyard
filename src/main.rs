@@ -1,4 +1,5 @@
 mod agents;
+mod claude;
 mod ipc;
 mod legacy_cleanup;
 mod protocol;
@@ -12,7 +13,7 @@ use protocol::{AgentState, Launch, Reply, Request, ServerId, SessionInfo, Size};
 use std::{env, io::IsTerminal, path::PathBuf};
 
 #[derive(Parser)]
-#[command(name = "ty", version, about = "TTYard keeps shells and coding agents running in the background.")]
+#[command(name = "yd", version, about = "TTYard keeps shells and coding agents running in the background.")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -74,7 +75,7 @@ fn main() -> std::process::ExitCode {
     match run(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("ty: {err:#}");
+            eprintln!("yd: {err:#}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -206,7 +207,7 @@ fn report(state: AgentState) -> Result<()> {
 
 fn print_sessions(sessions: &[SessionInfo]) {
     if sessions.is_empty() {
-        println!("No sessions. Run `ty new` to start a shell.");
+        println!("No sessions. Run `yd new` to start a shell.");
         return;
     }
     println!("{:<32}  {:<24}  {:<16}  VIEW", "SESSION", "AGENT", "STATUS");

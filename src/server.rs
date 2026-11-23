@@ -1,5 +1,6 @@
 use crate::{
     agents::AgentProcesses,
+    claude::StatusMonitor,
     ipc::{Listener, Stream},
     protocol::{self, Connection, Endpoint, Input, Launch, Reply, Request},
     session::{Session, View},
@@ -9,6 +10,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, TryLockError},
     io::{ErrorKind, Write},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -48,8 +50,11 @@ pub fn run() -> Result<()> {
 
     let server = Arc::new(Server::default());
     let monitor = Arc::clone(&server);
-    thread::spawn(move || monitor.watch_processes());
-    while !server.stopping.load(Ordering::Acquire) {
+    let watcher = thread::spawn(move || monitor.watch_processes(&dir));
+    let result = loop {
+        if server.stopping.load(Ordering::Acquire) {
+            break Ok(());
+        }
         match listener.accept() {
             Ok(Some(stream)) => {
                 let server = Arc::clone(&server);
@@ -60,9 +65,13 @@ pub fn run() -> Result<()> {
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(err) => return Err(err).context("accept client"),
+            Err(err) => break Err(err).context("accept client"),
         }
-    }
+    };
+    server.stopping.store(true, Ordering::Release);
+    watcher.thread().unpark();
+    let _ = watcher.join();
+    result?;
     fs::remove_file(path)?;
     Ok(())
 }
@@ -163,22 +172,29 @@ impl Server {
         }
     }
 
-    fn watch_processes(&self) {
-        let mut monitor = AgentProcesses::default();
+    fn watch_processes(&self, state_dir: &Path) {
+        let mut processes = AgentProcesses::default();
+        let mut claude = StatusMonitor::default();
         while !self.stopping.load(Ordering::Acquire) {
             let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
-            let running: Vec<_> = sessions.iter().filter_map(|session| {
-                let _ = session.reap();
-                Some((session, session.pid()?))
-            }).collect();
-            if !running.is_empty() {
-                let roots: Vec<_> = running.iter().map(|(_, pid)| *pid).collect();
-                let agents = monitor.detect(&roots);
-                for (session, pid) in running {
-                    session.detect(agents.get(&pid).copied());
-                }
+            let running: Vec<_> = sessions
+                .iter()
+                .filter_map(|session| {
+                    let _ = session.reap();
+                    Some((session, session.pid()?))
+                })
+                .collect();
+            let roots: Vec<_> = running.iter().map(|(_, pid)| *pid).collect();
+            let agents = processes.detect(&roots);
+            claude.update(&agents, state_dir);
+            for (session, pid) in running {
+                let agent = agents.get(&pid).copied();
+                session.detect(
+                    agent.map(|agent| agent.name),
+                    agent.and_then(|agent| claude.state(agent)),
+                );
             }
-            thread::sleep(Duration::from_millis(650));
+            thread::park_timeout(Duration::from_millis(650));
         }
     }
 }
