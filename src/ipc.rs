@@ -77,7 +77,7 @@ mod platform {
         Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION},
         System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-            PeekNamedPipe, SetNamedPipeHandleState, WaitNamedPipeW,
+            PeekNamedPipe, SetNamedPipeHandleState,
         },
     };
 
@@ -186,15 +186,12 @@ mod platform {
             match file {
                 Ok(file) => return Ok(Some(Stream::new(file))),
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
-                    if remaining == 0 {
+                    if Instant::now() >= deadline {
                         return Ok(None);
                     }
-                    let name = wide_path(path);
-                    // A concurrent client may have taken the pending instance.
-                    if unsafe { WaitNamedPipeW(name.as_ptr(), remaining) } == 0 {
-                        return Ok(None);
-                    }
+                    // A hook and the dashboard can connect at the same time.
+                    // Retry the open while the listener creates another instance.
+                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     return Ok(None);

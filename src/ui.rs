@@ -246,7 +246,7 @@ impl Dashboard {
             }
             KeyCode::Char('n' | 'N' | 'c' | 'C') => {
                 let claude = matches!(key.code, KeyCode::Char('c' | 'C'));
-                let result = launch(None, None, Vec::new(), claude).and_then(|name| {
+                let result = launch(None, None, Vec::new(), claude, None).and_then(|name| {
                     self.refresh()?;
                     self.open(&name, area)
                 });

@@ -4,7 +4,8 @@ use std::{collections::HashMap, ffi::OsStr};
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub fn agent_name(command: &str) -> Option<&'static str> {
-    let name = command.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let mut components = command.rsplit(['/', '\\']);
+    let name = components.next()?.to_ascii_lowercase();
     let stem = name
         .rsplit_once('.')
         .filter(|(_, extension)| matches!(*extension, "exe" | "cmd" | "ps1" | "js" | "mjs" | "py"))
@@ -17,8 +18,22 @@ pub fn agent_name(command: &str) -> Option<&'static str> {
         "copilot" => Some("GitHub Copilot"),
         "aider" => Some("Aider"),
         "qwen" | "qwen-code" => Some("Qwen Code"),
+        // The native installer can run a versioned binary through the claude symlink.
+        _ if is_version_name(stem)
+            && components.next().is_some_and(|part| part.eq_ignore_ascii_case("versions"))
+            && components.next().is_some_and(|part| part.eq_ignore_ascii_case("claude")) =>
+        {
+            Some("Claude Code")
+        }
         _ => None,
     }
+}
+
+fn is_version_name(name: &str) -> bool {
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    let version = stem.split('-').next().unwrap_or(stem);
+    version.split('.').count() == 3
+        && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 pub fn claude_command(mut args: Vec<String>) -> Result<Vec<String>> {
@@ -103,17 +118,23 @@ impl AgentProcesses {
                 (*root, pids)
             })
             .collect();
-        let wrappers: Vec<_> = trees
+        let candidates: Vec<_> = trees
             .iter()
             .flat_map(|(_, pids)| pids)
             .copied()
-            .filter(|pid| system.process(*pid).is_some_and(is_wrapper))
+            .filter(|pid| {
+                system.process(*pid).is_some_and(|process| {
+                    is_wrapper(process) || is_version_name(&process.name().to_string_lossy().to_ascii_lowercase())
+                })
+            })
             .collect();
-        if !wrappers.is_empty() {
+        if !candidates.is_empty() {
             system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&wrappers),
+                ProcessesToUpdate::Some(&candidates),
                 false,
-                ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+                ProcessRefreshKind::nothing()
+                    .with_cmd(UpdateKind::OnlyIfNotSet)
+                    .with_exe(UpdateKind::OnlyIfNotSet),
             );
         }
 
@@ -134,17 +155,19 @@ fn is_wrapper(process: &Process) -> bool {
 }
 
 fn process_agent(process: &Process) -> Option<&'static str> {
-    agent_name(process.name().to_str()?).or_else(|| {
-        if !is_wrapper(process) {
-            return None;
-        }
-        let args = process.cmd();
-        if args.get(1).and_then(|arg| arg.to_str()) == Some("-m") {
-            return args.get(2)?.to_str().and_then(agent_name);
-        }
-        let script = args.iter().skip(1).find(|arg| !arg.to_string_lossy().starts_with('-'))?;
-        script_agent(script)
-    })
+    process.name().to_str().and_then(agent_name)
+        .or_else(|| process.exe().and_then(|path| path.to_str()).and_then(agent_name))
+        .or_else(|| {
+            if !is_wrapper(process) {
+                return process.cmd().first()?.to_str().and_then(agent_name);
+            }
+            let args = process.cmd();
+            if args.get(1).and_then(|arg| arg.to_str()) == Some("-m") {
+                return args.get(2)?.to_str().and_then(agent_name);
+            }
+            let script = args.iter().skip(1).find(|arg| !arg.to_string_lossy().starts_with('-'))?;
+            script_agent(script)
+        })
 }
 
 fn script_agent(script: &OsStr) -> Option<&'static str> {
@@ -161,4 +184,23 @@ fn script_agent(script: &OsStr) -> Option<&'static str> {
         .into_iter()
         .find_map(|(package, name)| path.contains(package).then_some(name))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_name;
+
+    #[test]
+    fn recognizes_native_claude_install_paths() {
+        assert_eq!(
+            agent_name("/home/user/.local/share/claude/versions/2.1.330"),
+            Some("Claude Code"),
+        );
+        assert_eq!(
+            agent_name(r"C:\Users\User\.local\share\Claude\versions\2.1.330.EXE"),
+            Some("Claude Code"),
+        );
+        assert_eq!(agent_name("/tools/other/versions/2.1.330"), None);
+        assert_eq!(agent_name("/tools/claude/versions/helper"), None);
+    }
 }

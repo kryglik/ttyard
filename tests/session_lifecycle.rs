@@ -24,8 +24,9 @@ impl TestServer {
         let output = self.command(args);
         assert!(
             output.status.success(),
-            "{args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "{args:?} failed: {}\nServer log: {}",
+            String::from_utf8_lossy(&output.stderr),
+            fs::read_to_string(self.state.path().join("server.log")).unwrap_or_default()
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
     }

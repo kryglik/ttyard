@@ -38,13 +38,14 @@ Press **X** in the sidebar to clear all exited sessions. You can clear an indivi
 
 ## Command line
 
-Run `ty` when TTYard's executable is on your PATH. If you also use Astral's `ty` Python type checker, use the build path above to open TTYard. Each session starts in the directory where you run the command. [Astral's ty documentation](https://docs.astral.sh/ty/)
+Run `ty` when TTYard's executable is on your PATH. If you also use Astral's `ty` Python type checker, use the build path above to open TTYard. Each session starts in the directory where you run the command. Pass `--cwd DIRECTORY` to `ty new` or `ty claude` to pick another directory. [Astral's ty documentation](https://docs.astral.sh/ty/)
 
 | Command | Action |
 | --- | --- |
 | `ty new dev` | Start a named shell in the background. |
 | `ty new review -- codex` | Start a specific program in a session. |
 | `ty claude research` | Start Claude Code with live status hooks. |
+| `ty claude research --cwd "./example project"` | Start Claude Code in a specific directory with live status hooks. |
 | `ty watch` | Open the session dashboard. |
 | `ty ls` | List sessions and their current status. |
 | `ty attach dev` | Reconnect to the shell. Press **Ctrl+G** to detach. |

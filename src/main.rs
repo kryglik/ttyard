@@ -9,7 +9,7 @@ mod ui;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use protocol::{AgentState, Launch, Reply, Request, ServerId, SessionInfo, Size};
-use std::{env, io::IsTerminal};
+use std::{env, io::IsTerminal, path::PathBuf};
 
 #[derive(Parser)]
 #[command(name = "ty", version, about = "TTYard keeps shells and coding agents running in the background.")]
@@ -25,6 +25,9 @@ enum Command {
     /// Start a shell or program in a detached session.
     New {
         name: Option<String>,
+        /// Start in this directory.
+        #[arg(long, value_name = "DIRECTORY")]
+        cwd: Option<PathBuf>,
         /// Label a session for an agent with a custom command.
         #[arg(long)]
         agent: Option<String>,
@@ -34,6 +37,9 @@ enum Command {
     /// Start Claude Code with live working, waiting, and done states.
     Claude {
         name: Option<String>,
+        /// Start Claude in this directory.
+        #[arg(long, value_name = "DIRECTORY")]
+        cwd: Option<PathBuf>,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -77,8 +83,8 @@ fn main() -> std::process::ExitCode {
 fn run(cli: Cli) -> Result<()> {
     match cli.command.unwrap_or(Command::Watch) {
         Command::Watch => ui::dashboard()?,
-        Command::New { name, agent, command } => println!("{}", launch(name, agent, command, false)?),
-        Command::Claude { name, args } => println!("{}", launch(name, None, args, true)?),
+        Command::New { name, cwd, agent, command } => println!("{}", launch(name, agent, command, false, cwd)?),
+        Command::Claude { name, cwd, args } => println!("{}", launch(name, None, args, true, cwd)?),
         Command::Attach { name } => ui::attach(&name)?,
         Command::Ls => print_sessions(&sessions(None)?),
         Command::Peek { name } => match required_request(Request::Peek { name })? {
@@ -109,13 +115,20 @@ fn launch(
     agent: Option<String>,
     command: Vec<String>,
     claude: bool,
+    cwd: Option<PathBuf>,
 ) -> Result<String> {
+    let cwd = match cwd {
+        Some(path) => std::path::absolute(&path)
+            .with_context(|| format!("resolve working directory {}", path.display()))?,
+        None => env::current_dir().context("get working directory")?,
+    };
+    ensure!(cwd.is_dir(), "working directory {} is unavailable", cwd.display());
     let launch = Launch {
         name,
         agent,
         command,
         claude,
-        cwd: env::current_dir().context("get working directory")?,
+        cwd,
         env: env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .collect(),
