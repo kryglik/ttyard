@@ -137,6 +137,8 @@ fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
     let status = session.status.as_str();
     let label = match status {
         "Waiting for you" => "Waiting",
+        "Done" => "DONE",
+        "Idle" => "IDLE",
         _ if session.exited => "Exited",
         _ => status,
     };
@@ -150,6 +152,9 @@ fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
     let status = Span::styled(label, Style::new().fg(color));
     let separator = Span::styled(" · ", Style::new().fg(Color::DarkGray));
     let details = match session.agent.as_deref() {
+        Some(CLAUDE_CODE) if matches!(label, "DONE" | "IDLE") => {
+            vec![status, separator, Span::raw("Claude")]
+        }
         Some(CLAUDE_CODE) if !session.exited => vec![Span::raw("Claude"), separator, status],
         Some(agent) => vec![status, separator, Span::styled(agent, Style::new().fg(Color::Gray))],
         None => vec![status],

@@ -137,6 +137,7 @@ fn run(initial_session: Option<&str>) -> Result<()> {
             if Instant::now() < poll_pane_at
                 && input.bytes.is_empty()
                 && input.scroll == 0
+                && !input.acknowledge
                 && paste.is_none()
                 && size == pane.size
             {
@@ -274,7 +275,10 @@ impl Dashboard {
         if let Some(pane) = &mut self.pane
             && let Some(input) = pane.mouse.input(event, layout.pane, pane.size, &pane.frame)
         {
-            return (input, false);
+            return (
+                Input { acknowledge: matches!(event.kind, MouseEventKind::Down(_)), ..input },
+                false,
+            );
         }
         let position = Position::new(event.column, event.row);
         if !layout.sidebar.contains(position) {
@@ -364,8 +368,12 @@ impl Pane {
             } else {
                 text.into_bytes()
             };
-            for chunk in bytes.chunks(4096) {
-                changed |= self.read(Input { bytes: chunk.to_vec(), ..Input::default() })?;
+            for (index, chunk) in bytes.chunks(4096).enumerate() {
+                changed |= self.read(Input {
+                    bytes: chunk.to_vec(),
+                    acknowledge: index == 0,
+                    ..Input::default()
+                })?;
             }
         }
         Ok(changed)
@@ -396,7 +404,8 @@ fn terminal_input(key: KeyEvent, size: Size, application_cursor: bool) -> Input 
             ..Input::default()
         };
     }
-    Input { bytes: key_bytes(key, application_cursor), ..Input::default() }
+    let bytes = key_bytes(key, application_cursor);
+    Input { acknowledge: !bytes.is_empty(), bytes, ..Input::default() }
 }
 
 fn key_bytes(key: KeyEvent, application_cursor: bool) -> Vec<u8> {

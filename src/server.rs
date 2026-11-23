@@ -190,7 +190,7 @@ impl Server {
             for (session, pid) in running {
                 let agent = agents.get(&pid).copied();
                 session.detect(
-                    agent.map(|agent| agent.name),
+                    agent,
                     agent.and_then(|agent| claude.state(agent)),
                 );
             }

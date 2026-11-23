@@ -136,6 +136,8 @@ pub struct Input {
     pub size: Option<Size>,
     pub bytes: Vec<u8>,
     pub scroll: i32,
+    #[serde(default)]
+    pub acknowledge: bool,
 }
 
 #[derive(Serialize, Deserialize)]

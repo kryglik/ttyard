@@ -20,6 +20,48 @@ const QUERY_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 
 #[derive(Default)]
+pub struct Activity {
+    state: Option<AgentState>,
+    turn: Turn,
+}
+
+#[derive(Default, PartialEq)]
+enum Turn {
+    #[default]
+    Idle,
+    Working,
+    Done,
+}
+
+impl Activity {
+    pub fn observe(&mut self, state: Option<AgentState>) {
+        match state {
+            Some(AgentState::Working) => self.turn = Turn::Working,
+            Some(AgentState::Idle) if self.turn == Turn::Working => self.turn = Turn::Done,
+            _ => {}
+        }
+        if state.is_some() || self.state != Some(AgentState::Idle) {
+            self.state = state;
+        }
+    }
+
+    pub fn state(&self) -> Option<AgentState> {
+        if self.turn == Turn::Done && matches!(self.state, None | Some(AgentState::Idle)) {
+            Some(AgentState::Done)
+        } else {
+            self.state
+        }
+    }
+
+    pub fn acknowledge(&mut self) {
+        if self.turn == Turn::Done {
+            self.turn = Turn::Idle;
+            self.state = self.state.or(Some(AgentState::Idle));
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct StatusMonitor {
     query: Option<StatusQuery>,
     next_query: Option<Instant>,
@@ -211,6 +253,32 @@ pub fn screen_state(screen: &vt100::Screen) -> Option<AgentState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_waits_for_acknowledgement() {
+        let mut activity = Activity::default();
+        activity.observe(Some(AgentState::Waiting));
+        activity.observe(Some(AgentState::Idle));
+        assert_eq!(activity.state(), Some(AgentState::Idle));
+
+        activity.observe(Some(AgentState::Working));
+        activity.acknowledge();
+        activity.observe(Some(AgentState::Waiting));
+        activity.observe(None);
+        activity.observe(Some(AgentState::Idle));
+        assert_eq!(activity.state(), Some(AgentState::Done));
+
+        activity.observe(Some(AgentState::Idle));
+        activity.observe(None);
+        assert_eq!(activity.state(), Some(AgentState::Done));
+        activity.acknowledge();
+        activity.observe(Some(AgentState::Idle));
+        assert_eq!(activity.state(), Some(AgentState::Idle));
+
+        activity.observe(Some(AgentState::Working));
+        activity.observe(Some(AgentState::Idle));
+        assert_eq!(activity.state(), Some(AgentState::Done));
+    }
 
     #[test]
     fn uses_reported_status_for_only_the_detected_processes() {

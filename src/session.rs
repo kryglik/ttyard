@@ -35,8 +35,9 @@ struct Terminal {
     size: Size,
     revision: u64,
     last_output: Option<Instant>,
-    detected_agent: Option<&'static str>,
+    detected_agent: Option<agents::DetectedAgent>,
     observed: Option<AgentState>,
+    claude_activity: claude::Activity,
     reported: Option<AgentState>,
     exit_code: Option<u32>,
     closed: bool,
@@ -73,6 +74,7 @@ impl Session {
             last_output: None,
             detected_agent: None,
             observed: None,
+            claude_activity: claude::Activity::default(),
             reported: None,
             exit_code: None,
             closed: false,
@@ -101,6 +103,7 @@ impl Session {
                     terminal.parser.process(&buffer[..count]);
                     terminal.revision += 1;
                     terminal.last_output = Some(Instant::now());
+                    terminal.update_claude_activity(false);
                     std::mem::take(&mut terminal.parser.callbacks_mut().response)
                 };
                 if let Some(input) = replies.upgrade().filter(|_| !response.is_empty()) {
@@ -135,14 +138,15 @@ impl Session {
 
     pub fn info(&self) -> SessionInfo {
         let terminal = self.terminal.lock().unwrap();
-        let agent = self.pinned_agent.clone().or_else(|| terminal.detected_agent.map(str::to_owned));
+        let agent = self.pinned_agent.clone().or_else(|| {
+            terminal.detected_agent.map(|agent| agent.name.to_owned())
+        });
         let status = if let Some(code) = terminal.exit_code {
             format!("Exited ({code})")
         } else if let Some(state) = terminal.reported {
             state.label().to_string()
-        } else if terminal.detected_agent == Some(agents::CLAUDE_CODE) {
-            terminal.observed
-                .or_else(|| claude::screen_state(terminal.parser.screen()))
+        } else if terminal.detected_agent.is_some_and(|agent| agent.name == agents::CLAUDE_CODE) {
+            terminal.claude_activity.state()
                 .map_or("Running", AgentState::label)
                 .into()
         } else if agent.is_none() {
@@ -169,10 +173,16 @@ impl Session {
         self.terminal.lock().unwrap().reported = Some(state);
     }
 
-    pub fn detect(&self, agent: Option<&'static str>, state: Option<AgentState>) {
+    pub fn detect(&self, agent: Option<agents::DetectedAgent>, state: Option<AgentState>) {
         let mut terminal = self.terminal.lock().unwrap();
+        let agent_changed = terminal.detected_agent != agent;
+        let status_changed = agent_changed || terminal.observed != state;
+        if agent_changed {
+            terminal.claude_activity = claude::Activity::default();
+        }
         terminal.detected_agent = agent;
         terminal.observed = state;
+        terminal.update_claude_activity(status_changed);
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -223,6 +233,9 @@ impl Session {
         if let Some(size) = input.size {
             self.resize(size.bounded())?;
         }
+        let opening = view.revision.is_none();
+        let mut terminal = self.terminal.lock().unwrap();
+        ensure!(!terminal.closed, "session {} was closed", self.name);
         if !input.bytes.is_empty() {
             ensure!(input.bytes.len() <= 8192, "terminal input chunk is too large");
             if let Some(sender) = self.input.lock().unwrap().as_ref() {
@@ -234,8 +247,9 @@ impl Session {
             }
         }
 
-        let mut terminal = self.terminal.lock().unwrap();
-        ensure!(!terminal.closed, "session {} was closed", self.name);
+        if opening || input.acknowledge {
+            terminal.acknowledge();
+        }
         let scrollback = view
             .scrollback
             .saturating_add_signed(input.scroll as isize)
@@ -279,6 +293,35 @@ impl Session {
             process.master.resize(pty_size(size)).context("resize terminal")?;
         }
         Ok(())
+    }
+}
+
+impl Terminal {
+    fn update_claude_activity(&mut self, status_changed: bool) {
+        if self.reported.is_some()
+            || !self.detected_agent.is_some_and(|agent| agent.name == agents::CLAUDE_CODE)
+        {
+            return;
+        }
+        let state = match self.observed {
+            None | Some(AgentState::Idle) => {
+                let cue = claude::screen_state(self.parser.screen());
+                // A turn can start between queries, so an unchanged idle sample needs a screen cue.
+                if self.observed.is_some() && !status_changed && cue.is_none() {
+                    return;
+                }
+                cue.or(self.observed)
+            }
+            state => state,
+        };
+        self.claude_activity.observe(state);
+    }
+
+    fn acknowledge(&mut self) {
+        if self.reported == Some(AgentState::Done) {
+            self.reported = Some(AgentState::Idle);
+        }
+        self.claude_activity.acknowledge();
     }
 }
 

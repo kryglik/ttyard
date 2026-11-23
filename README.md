@@ -60,6 +60,8 @@ Run `yd` when TTYard's executable is on your PATH. Each session starts in the di
 
 Run `cd` to your project and then `claude` in any TTYard shell. The sidebar identifies Claude and shows **Working**, **Waiting**, or **Idle** from Claude's session status. For older Claude releases, TTYard reads cues from the visible terminal and shows **Running** when the state is unclear. [Claude Code session status](https://code.claude.com/docs/en/agent-view#list-sessions-as-json)
 
+When Claude finishes a turn, the sidebar marks it **DONE**. Opening the session changes it to **IDLE**. If the pane is already open, press a key or click inside it to acknowledge the result.
+
 TTYard also detects Codex, Gemini CLI, OpenCode, GitHub Copilot CLI, Aider, and Qwen Code. For those sessions, **Output** means the terminal recently produced output and **Quiet** means it has been silent for a few seconds. A custom program can use `yd new review --agent "Custom Agent" -- my-agent` and report its state from inside the session with `yd report working`, `waiting`, `done`, `idle`, or `error`.
 
 Sessions and their recent screen history live in memory. They survive client detach and terminal closure, and end if the background server or machine shuts down.
