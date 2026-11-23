@@ -143,6 +143,36 @@ pub struct Frame {
     pub screen: Option<String>,
     pub application_cursor: bool,
     pub bracketed_paste: bool,
+    #[serde(default)]
+    pub mouse: MouseTracking,
+    #[serde(default)]
+    pub in_scrollback: bool,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MouseTracking {
+    #[serde(with = "MouseMode")]
+    pub mode: vt100::MouseProtocolMode,
+    #[serde(with = "MouseEncoding")]
+    pub encoding: vt100::MouseProtocolEncoding,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "vt100::MouseProtocolMode")]
+enum MouseMode {
+    None,
+    Press,
+    PressRelease,
+    ButtonMotion,
+    AnyMotion,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "vt100::MouseProtocolEncoding")]
+enum MouseEncoding {
+    Default,
+    Utf8,
+    Sgr,
 }
 
 pub type ServerId = [u8; 32];

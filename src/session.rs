@@ -1,6 +1,6 @@
 use crate::{
     agents,
-    protocol::{self, AgentState, Frame, Input, Launch, SessionInfo, Size},
+    protocol::{self, AgentState, Frame, Input, Launch, MouseTracking, SessionInfo, Size},
 };
 use anyhow::{Context, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -247,6 +247,11 @@ impl Session {
             screen,
             application_cursor: screen_state.application_cursor(),
             bracketed_paste: screen_state.bracketed_paste(),
+            mouse: MouseTracking {
+                mode: screen_state.mouse_protocol_mode(),
+                encoding: screen_state.mouse_protocol_encoding(),
+            },
+            in_scrollback: view.scrollback != 0,
         })
     }
 

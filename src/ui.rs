@@ -1,3 +1,4 @@
+mod mouse;
 mod view;
 
 use crate::{
@@ -9,12 +10,15 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     style::ResetColor,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{backend::CrosstermBackend, layout::Rect, widgets::ListState};
+use ratatui::{backend::CrosstermBackend, layout::{Position, Rect}, widgets::ListState};
 use std::{
     io::{self, IsTerminal},
     time::{Duration, Instant},
@@ -35,12 +39,14 @@ impl Terminal {
         let guard = Self;
         execute!(io::stdout(), EnterAlternateScreen, Hide, Clear(ClearType::All))?;
         let _ = execute!(io::stdout(), EnableBracketedPaste);
+        let _ = execute!(io::stdout(), EnableMouseCapture);
         Ok(guard)
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = execute!(io::stdout(), ResetColor, LeaveAlternateScreen, Show);
         let _ = terminal::disable_raw_mode();
@@ -63,9 +69,10 @@ fn run(initial_session: Option<&str>) -> Result<()> {
     let mut dashboard = Dashboard::new()?;
     let direct_attach = initial_session.is_some();
     if let Some(name) = initial_session {
-        dashboard.open(name, view::pane_size(area))?;
+        dashboard.open(name, area)?;
     }
     let mut refresh = Instant::now() + REFRESH;
+    let mut poll_pane_at = Instant::now();
     let mut redraw = true;
 
     loop {
@@ -75,7 +82,7 @@ fn run(initial_session: Option<&str>) -> Result<()> {
         redraw = false;
         let until_refresh = refresh.saturating_duration_since(Instant::now());
         let wait = if dashboard.pane.is_some() {
-            FRAME_INTERVAL.min(until_refresh)
+            poll_pane_at.saturating_duration_since(Instant::now()).min(until_refresh)
         } else {
             until_refresh
         };
@@ -101,13 +108,14 @@ fn run(initial_session: Option<&str>) -> Result<()> {
                             input = terminal_input(key, pane.size, pane.frame.application_cursor);
                         }
                     } else {
-                        if dashboard.menu_key(key, view::pane_size(area)) {
+                        if dashboard.menu_key(key, area) {
                             return Ok(());
                         }
                         redraw = true;
                     }
                 }
                 Event::Paste(text) => paste = Some(text),
+                Event::Mouse(event) => (input, redraw) = dashboard.mouse_input(event, area),
                 _ => {}
             }
         }
@@ -126,6 +134,15 @@ fn run(initial_session: Option<&str>) -> Result<()> {
 
         if let Some(pane) = &mut dashboard.pane {
             let size = view::pane_size(area);
+            if Instant::now() < poll_pane_at
+                && input.bytes.is_empty()
+                && input.scroll == 0
+                && paste.is_none()
+                && size == pane.size
+            {
+                continue;
+            }
+            poll_pane_at = Instant::now() + FRAME_INTERVAL;
             match pane.update(size, input, paste) {
                 Ok(changed) => redraw |= changed,
                 Err(err) if direct_attach => return Err(err),
@@ -173,12 +190,20 @@ impl Dashboard {
         Ok(true)
     }
 
-    fn open(&mut self, name: &str, size: Size) -> Result<()> {
+    fn open(&mut self, name: &str, area: Rect) -> Result<()> {
+        if self.pane.as_ref().is_some_and(|pane| pane.name == name) {
+            return Ok(());
+        }
         let index = self.sessions.iter().position(|session| session.name == name)
             .with_context(|| format!("no session named {name}"))?;
         let session = &self.sessions[index];
-        self.pane = Some(Pane::open(session, size)?);
+        let next = Pane::open(session, view::pane_size(area))?;
+        self.detach()?;
+        self.pane = Some(next);
         self.selection.select(Some(index));
+        let visible = view::Layout::new(area).map_or(1, |layout| layout.visible_sessions());
+        let offset = self.selection.offset().clamp(index.saturating_sub(visible.saturating_sub(1)), index);
+        *self.selection.offset_mut() = offset;
         self.notice = None;
         Ok(())
     }
@@ -199,7 +224,7 @@ impl Dashboard {
         })
     }
 
-    fn menu_key(&mut self, key: KeyEvent, size: Size) -> bool {
+    fn menu_key(&mut self, key: KeyEvent, area: Rect) -> bool {
         let index = self.selection.selected().unwrap_or_default();
         let last = self.sessions.len().saturating_sub(1);
         match key.code {
@@ -217,17 +242,13 @@ impl Dashboard {
                 });
             }
             KeyCode::Enter => {
-                if let Some(name) = self.sessions.get(index).map(|session| session.name.clone()) {
-                    if let Err(err) = self.open(&name, size) {
-                        self.notice = Some(format!("{err:#}"));
-                    }
-                }
+                self.open_selected(index, area);
             }
             KeyCode::Char('n' | 'N' | 'c' | 'C') => {
                 let claude = matches!(key.code, KeyCode::Char('c' | 'C'));
                 let result = launch(None, None, Vec::new(), claude).and_then(|name| {
                     self.refresh()?;
-                    self.open(&name, size)
+                    self.open(&name, area)
                 });
                 if let Err(err) = result {
                     self.notice = Some(format!("{err:#}"));
@@ -236,6 +257,58 @@ impl Dashboard {
             _ => {}
         }
         false
+    }
+
+    fn open_selected(&mut self, index: usize, area: Rect) {
+        if let Some(name) = self.sessions.get(index).map(|session| session.name.clone())
+            && let Err(err) = self.open(&name, area)
+        {
+            self.notice = Some(format!("{err:#}"));
+        }
+    }
+
+    fn mouse_input(&mut self, event: MouseEvent, area: Rect) -> (Input, bool) {
+        let Some(layout) = view::Layout::new(area) else {
+            return (Input::default(), false);
+        };
+        if let Some(pane) = &mut self.pane
+            && let Some(input) = pane.mouse.input(event, layout.pane, pane.size, &pane.frame)
+        {
+            return (input, false);
+        }
+        let position = Position::new(event.column, event.row);
+        if !layout.sidebar.contains(position) {
+            return (Input::default(), false);
+        }
+        let changed = match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(index) = layout.session_at(position, self.selection.offset()) {
+                    self.open_selected(index, area);
+                    true
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::ScrollUp => self.scroll_sidebar(-1, layout.visible_sessions()),
+            MouseEventKind::ScrollDown => self.scroll_sidebar(1, layout.visible_sessions()),
+            _ => false,
+        };
+        (Input::default(), changed)
+    }
+
+    fn scroll_sidebar(&mut self, amount: isize, visible: usize) -> bool {
+        let previous = self.selection.offset();
+        let offset = previous.saturating_add_signed(amount).min(self.sessions.len().saturating_sub(visible));
+        if previous == offset {
+            return false;
+        }
+        if self.pane.is_none()
+            && let Some(selected) = self.selection.selected()
+        {
+            self.select(selected.clamp(offset, offset + visible - 1));
+        }
+        *self.selection.offset_mut() = offset;
+        true
     }
 
     fn select(&mut self, index: usize) {
@@ -253,6 +326,7 @@ struct Pane {
     size: Size,
     screen: vt100::Parser,
     frame: Frame,
+    mouse: mouse::PaneMouse,
 }
 
 impl Pane {
@@ -266,7 +340,15 @@ impl Pane {
             size: Some(size),
             ..Input::default()
         })?;
-        Ok(Self { name, was_running: !session.exited, connection, size, screen, frame })
+        Ok(Self {
+            name,
+            was_running: !session.exited,
+            connection,
+            size,
+            screen,
+            frame,
+            mouse: mouse::PaneMouse::default(),
+        })
     }
 
     fn update(&mut self, size: Size, mut input: Input, paste: Option<String>) -> Result<bool> {

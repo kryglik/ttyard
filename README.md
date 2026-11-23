@@ -30,6 +30,8 @@ TTYard starts PowerShell by default.
 
 The left sidebar shows sessions and agent status while the active terminal is open on the right. Press **Ctrl+G** to detach and focus the sidebar. Use **↑** and **↓** to choose a session and **Enter** to attach. Press **N** to open PowerShell, **C** for Claude Code, or **Q** to quit from the sidebar.
 
+Click a session in the sidebar to switch to it. Use the mouse wheel over the sidebar to scroll the session list, or over the terminal to scroll its history. Programs that enable mouse tracking receive mouse input in the active pane when it is managed by the updated background server. In Windows Terminal, hold **Shift** while dragging to select text. [Windows Terminal selection](https://learn.microsoft.com/en-us/windows/terminal/selection)
+
 Inside a terminal, **Shift+Page Up** and **Shift+Page Down** scroll through its history. When the shell exits, focus returns to the sidebar. Select an exited session and press **Enter** to review its last screen.
 
 Press **X** in the sidebar to clear all exited sessions. You can clear an individual exited session with `ty close NAME`. When an earlier background server still owns running shells, cleanup hides exited sessions from the sidebar and `ls`. Their output is available through `ty peek NAME` until the server stops.
@@ -55,6 +57,6 @@ Run `ty` when TTYard's executable is on your PATH. If you also use Astral's `ty`
 
 `ty claude` uses per-session hooks to show when Claude is working, waiting for permission, done with a turn, or has reported an error. Claude Code needs to be installed, on PATH and configured for use. To pass arguments to Claude, use `ty claude research -- --continue` or put other Claude flags after `--`. [Claude Code hooks reference](https://code.claude.com/docs/en/hooks)
 
-TTYard also looks for Claude Code, Codex, Gemini CLI, OpenCode, GitHub Copilot CLI, Aider, and Qwen Code in its shells. For those sessions, **Output** means the terminal recently produced output and **Quiet** means it has been silent for a few seconds. A custom program can use `ty new review --agent "Custom Agent" -- my-agent` and report its state from inside the session with `ty report working`, `waiting`, `done`, `idle`, or `error`.
+TTYard automatically detects Claude Code when you run `claude` in one of its shells. It also detects Codex, Gemini CLI, OpenCode, GitHub Copilot CLI, Aider, and Qwen Code. For those sessions, **Output** means the terminal recently produced output and **Quiet** means it has been silent for a few seconds. A custom program can use `ty new review --agent "Custom Agent" -- my-agent` and report its state from inside the session with `ty report working`, `waiting`, `done`, `idle`, or `error`.
 
 Sessions and their recent screen history live in memory. They survive client detach and terminal closure, and end if the background server or machine shuts down.

@@ -2,21 +2,21 @@ use super::Dashboard;
 use crate::protocol::{SessionInfo, Size};
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, HighlightSpacing, List, ListItem, Paragraph, Wrap},
 };
 use std::num::NonZeroU16;
 
-struct Layout {
-    sidebar: Rect,
-    pane: Rect,
+pub(super) struct Layout {
+    pub sidebar: Rect,
+    pub pane: Rect,
     footer: Rect,
 }
 
 impl Layout {
-    fn new(area: Rect) -> Option<Self> {
+    pub fn new(area: Rect) -> Option<Self> {
         if area.width < 34 || area.height < 6 {
             return None;
         }
@@ -27,6 +27,24 @@ impl Layout {
             pane: Rect::new(area.x + left, area.y, area.width - left, height),
             footer: Rect::new(area.x, area.y + height, area.width, 1),
         })
+    }
+
+    fn session_rows(&self) -> Rect {
+        let area = self.sidebar;
+        Rect::new(area.x, area.y + 2, area.width - 1, area.height - 2)
+    }
+
+    pub fn visible_sessions(&self) -> usize {
+        usize::from(self.session_rows().height / 2)
+    }
+
+    pub fn session_at(&self, position: Position, offset: usize) -> Option<usize> {
+        let rows = self.session_rows();
+        if !rows.contains(position) {
+            return None;
+        }
+        let item = usize::from((position.y - rows.y) / 2);
+        (item < self.visible_sessions()).then_some(offset + item)
     }
 }
 
@@ -45,7 +63,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
         frame.render_widget(Paragraph::new("Resize the terminal."), frame.area());
         return;
     };
-    draw_sidebar(frame, layout.sidebar, dashboard);
+    draw_sidebar(frame, &layout, dashboard);
     if let Some(pane) = &dashboard.pane {
         draw_screen(frame, layout.pane, pane.screen.screen());
     } else {
@@ -53,7 +71,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
             Some(notice) => Paragraph::new(notice.replace(char::is_control, " "))
                 .style(Style::new().fg(Color::Yellow)),
             None if dashboard.sessions.is_empty() => Paragraph::new("Press N to start a shell."),
-            None => Paragraph::new("Select a session and press Enter."),
+            None => Paragraph::new("Click a session or select it and press Enter."),
         };
         frame.render_widget(
             prompt.wrap(Wrap { trim: true }),
@@ -69,10 +87,16 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
         (false, _, true) => " ↑/↓ Select  Enter Open  N Shell  C Claude  X Clear exited  Q Quit",
         (false, _, false) => " N Shell  C AI  X Clean  Q Quit",
     };
-    frame.render_widget(Paragraph::new(keys).style(Style::new().fg(Color::Cyan)), layout.footer);
+    let footer = if let Some(notice) = dashboard.notice.as_deref().filter(|_| dashboard.pane.is_some()) {
+        Paragraph::new(notice.replace(char::is_control, " ")).style(Style::new().fg(Color::Yellow))
+    } else {
+        Paragraph::new(keys).style(Style::new().fg(Color::Cyan))
+    };
+    frame.render_widget(footer, layout.footer);
 }
 
-fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, dashboard: &mut Dashboard) {
+fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboard) {
+    let area = layout.sidebar;
     let border = Block::new().borders(Borders::RIGHT).border_style(Style::new().fg(Color::DarkGray));
     let inner = border.inner(area);
     frame.render_widget(border, area);
@@ -80,26 +104,33 @@ fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, dashboard: &mut Dashboard) {
         Paragraph::new(" TTYard").style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
-    let entries = dashboard.sessions.iter().map(session_item);
-    let highlight = if dashboard.pane.is_some() { Color::Indexed(236) } else { Color::Indexed(24) };
+    let active = dashboard.pane.as_ref().map(|pane| pane.name.as_str());
+    let entries = dashboard.sessions.iter().map(|session| session_item(session, active == Some(session.name.as_str())));
     let list = List::new(entries)
         .highlight_symbol("› ")
-        .highlight_style(Style::new().bg(highlight).add_modifier(Modifier::BOLD));
+        .highlight_spacing(HighlightSpacing::Always)
+        .highlight_style(Style::new().bg(Color::Indexed(24)).add_modifier(Modifier::BOLD));
     if dashboard.sessions.is_empty() {
         frame.render_widget(
             Paragraph::new(" No sessions").style(Style::new().fg(Color::DarkGray)),
             Rect::new(inner.x, inner.y + 2, inner.width, 1),
         );
     } else {
+        let mut state = dashboard.selection.clone();
+        if active.is_some() {
+            *state.selected_mut() = None;
+        }
+        *state.offset_mut() = state.offset().min(dashboard.sessions.len().saturating_sub(layout.visible_sessions()));
         frame.render_stateful_widget(
             list.style(Style::new().fg(Color::Gray)),
-            Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2),
-            &mut dashboard.selection,
+            layout.session_rows(),
+            &mut state,
         );
+        *dashboard.selection.offset_mut() = state.offset();
     }
 }
 
-fn session_item(session: &SessionInfo) -> ListItem<'_> {
+fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
     let status = session.status.as_str();
     let label = match status {
         "Waiting for you" => "Waiting",
@@ -118,10 +149,15 @@ fn session_item(session: &SessionInfo) -> ListItem<'_> {
         details.push(Span::styled(" · ", Style::new().fg(Color::DarkGray)));
         details.push(Span::styled(agent, Style::new().fg(Color::Gray)));
     }
-    ListItem::new(vec![
+    let item = ListItem::new(vec![
         Line::styled(&session.name, Style::new().fg(Color::White)),
         Line::from(details),
-    ])
+    ]);
+    if active {
+        item.style(Style::new().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD))
+    } else {
+        item
+    }
 }
 
 fn draw_screen(frame: &mut Frame<'_>, area: Rect, screen: &vt100::Screen) {
@@ -188,5 +224,17 @@ mod tests {
         assert_eq!(buffer[(0, 0)].symbol(), "T");
         assert_eq!(buffer[(13, 0)].symbol(), "h");
         assert_eq!(buffer[(13, 0)].fg, Color::Indexed(1));
+    }
+
+    #[test]
+    fn sidebar_clicks_match_the_scrolled_session_rows() {
+        let layout = Layout::new(Rect::new(0, 0, 80, 24)).unwrap();
+        let offset = 4;
+        assert_eq!(layout.session_at(Position::new(3, 1), offset), None);
+        assert_eq!(layout.session_at(Position::new(3, 2), offset), Some(4));
+        assert_eq!(layout.session_at(Position::new(3, 3), offset), Some(4));
+        assert_eq!(layout.session_at(Position::new(3, 4), offset), Some(5));
+        assert_eq!(layout.session_at(Position::new(30, 4), offset), None);
+        assert_eq!(layout.session_at(Position::new(3, 22), offset), None);
     }
 }
