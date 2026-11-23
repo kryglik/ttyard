@@ -1,0 +1,209 @@
+mod agents;
+mod ipc;
+mod legacy_cleanup;
+mod protocol;
+mod server;
+mod session;
+mod ui;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use protocol::{AgentState, Launch, Reply, Request, ServerId, SessionInfo, Size};
+use std::{env, io::IsTerminal};
+
+#[derive(Parser)]
+#[command(name = "ty", version, about = "TTYard keeps shells and coding agents running in the background.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Open the live session dashboard. This is also the default.
+    Watch,
+    /// Start a shell or program in a detached session.
+    New {
+        name: Option<String>,
+        /// Label a session for an agent with a custom command.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Start Claude Code with live working, waiting, and done states.
+    Claude {
+        name: Option<String>,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Open a session in this terminal. Press Ctrl+G to detach.
+    Attach { name: String },
+    /// List shells and agents, including exited sessions.
+    #[command(alias = "list")]
+    Ls,
+    /// Print the current screen of a session.
+    Peek { name: String },
+    /// End a session and remove it from the list.
+    Close { name: String },
+    /// Remove all exited sessions from the list.
+    Clean,
+    /// Stop the background server once all sessions have exited.
+    Stop,
+    /// Report an agent state from inside a session.
+    Report {
+        #[arg(value_enum)]
+        state: AgentState,
+    },
+    #[command(name = "__serve", hide = true)]
+    Serve,
+    #[command(name = "__hook", hide = true)]
+    Hook {
+        #[arg(value_enum)]
+        state: AgentState,
+    },
+}
+
+fn main() -> std::process::ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("ty: {err:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command.unwrap_or(Command::Watch) {
+        Command::Watch => ui::dashboard()?,
+        Command::New { name, agent, command } => println!("{}", launch(name, agent, command, false)?),
+        Command::Claude { name, args } => println!("{}", launch(name, None, args, true)?),
+        Command::Attach { name } => ui::attach(&name)?,
+        Command::Ls => print_sessions(&sessions(None)?),
+        Command::Peek { name } => match required_request(Request::Peek { name })? {
+            Reply::Screen(screen) => println!("{screen}"),
+            _ => bail!("unexpected response from the session server"),
+        },
+        Command::Close { name } => {
+            required_request(Request::Close { name })?;
+        }
+        Command::Clean => {
+            println!("{}", clean_exited()?);
+        }
+        Command::Stop => {
+            protocol::stop_server()?;
+        }
+        Command::Report { state } => report(state)?,
+        Command::Hook { state } => {
+            // Reporting should never interrupt a Claude Code turn.
+            let _ = report(state);
+        }
+        Command::Serve => server::run()?,
+    }
+    Ok(())
+}
+
+fn launch(
+    name: Option<String>,
+    agent: Option<String>,
+    command: Vec<String>,
+    claude: bool,
+) -> Result<String> {
+    let launch = Launch {
+        name,
+        agent,
+        command,
+        claude,
+        cwd: env::current_dir().context("get working directory")?,
+        env: env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect(),
+        size: if std::io::stdout().is_terminal() {
+            Size::current()
+        } else {
+            Size::default()
+        },
+    };
+    let mut connection = protocol::open(Request::Create(launch), true)?
+        .context("no session server is running")?;
+    let Reply::Created(name) = connection.reply()? else {
+        bail!("unexpected response from the session server");
+    };
+    let _ = legacy_cleanup::forget(connection.server_id()?, &name);
+    Ok(name)
+}
+
+fn sessions(attached: Option<&str>) -> Result<Vec<SessionInfo>> {
+    let Some((server, mut sessions)) = session_list()? else {
+        return Ok(Vec::new());
+    };
+    legacy_cleanup::filter(server, attached, &mut sessions)?;
+    Ok(sessions)
+}
+
+fn session_list() -> Result<Option<(ServerId, Vec<SessionInfo>)>> {
+    let Some(mut connection) = protocol::open(Request::List, false)? else {
+        return Ok(None);
+    };
+    let Reply::Sessions(sessions) = connection.reply()? else {
+        bail!("unexpected response from the session server");
+    };
+    Ok(Some((connection.server_id()?, sessions)))
+}
+
+fn required_request(request: Request) -> Result<Reply> {
+    protocol::request(request, false)?.context("no session server is running")
+}
+
+fn clean_exited() -> Result<&'static str> {
+    const CLEARED: &str = "Cleared exited sessions.";
+    let Some(mut connection) = protocol::open(Request::Clean, false)? else {
+        return Ok(CLEARED);
+    };
+    match connection.receive()? {
+        Some(Reply::Ok) => return Ok(CLEARED),
+        Some(Reply::Error(message)) => bail!("{message}"),
+        Some(_) => bail!("unexpected response from the session server"),
+        None => {}
+    }
+
+    // Earlier servers disconnect on Clean. Dismiss exited rows locally while
+    // that server still owns running shells.
+    let Some((server, sessions)) = session_list()? else {
+        return Ok(CLEARED);
+    };
+    ensure!(server == connection.server_id()?, "the session server restarted during cleanup. Try again");
+    if sessions.iter().any(|session| session.exited) {
+        if sessions.iter().all(|session| session.exited) {
+            protocol::stop_server()?;
+        } else {
+            legacy_cleanup::dismiss(server, &sessions)?;
+            return Ok("Cleared exited sessions from the list.");
+        }
+    }
+    Ok(CLEARED)
+}
+
+fn report(state: AgentState) -> Result<()> {
+    let id = env::var("SHELLKEEP_SESSION_ID").context("run report inside a TTYard session")?;
+    required_request(Request::Report { id, state })?;
+    Ok(())
+}
+
+fn print_sessions(sessions: &[SessionInfo]) {
+    if sessions.is_empty() {
+        println!("No sessions. Run `ty new` to start a shell.");
+        return;
+    }
+    println!("{:<32}  {:<24}  {:<16}  VIEW", "SESSION", "AGENT", "STATUS");
+    for session in sessions {
+        println!(
+            "{:<32}  {:<24}  {:<16}  {}",
+            session.name,
+            session.agent.as_deref().unwrap_or("Shell"),
+            session.status,
+            session.view(),
+        );
+    }
+}

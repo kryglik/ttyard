@@ -1,0 +1,427 @@
+use crate::{
+    agents,
+    protocol::{self, AgentState, Frame, Input, Launch, SessionInfo, Size},
+};
+use anyhow::{Context, Result, ensure};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::{
+    io::{Read, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct Session {
+    pub name: String,
+    pub id: String,
+    pinned_agent: Option<String>,
+    process: Mutex<Option<PtyProcess>>,
+    terminal: Arc<Mutex<Terminal>>,
+    input: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    attached: AtomicBool,
+}
+
+struct PtyProcess {
+    child: Box<dyn Child + Send + Sync>,
+    master: Box<dyn MasterPty + Send>,
+}
+
+struct Terminal {
+    parser: vt100::Parser<TerminalQueries>,
+    size: Size,
+    revision: u64,
+    last_output: Option<Instant>,
+    detected_agent: Option<&'static str>,
+    reported: Option<AgentState>,
+    exit_code: Option<u32>,
+    closed: bool,
+}
+
+#[derive(Default)]
+pub struct View {
+    scrollback: usize,
+    revision: Option<u64>,
+    size: Option<Size>,
+    rendered: Option<vt100::Parser>,
+}
+
+pub struct Attachment<'a>(&'a AtomicBool);
+
+impl Drop for Attachment<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Session {
+    pub fn start(name: String, launch: Launch) -> Result<Self> {
+        let id: String = protocol::random_token()?.iter().map(|byte| format!("{byte:02x}")).collect();
+        let size = launch.size.bounded();
+        let (command, pinned_agent) = prepare_command(launch, &name, &id)?;
+        let pair = native_pty_system().openpty(pty_size(size)).context("open terminal")?;
+        let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = pair.master.take_writer()?;
+        let terminal = Arc::new(Mutex::new(Terminal {
+            parser: vt100::Parser::new_with_callbacks(size.rows, size.cols, 500, TerminalQueries::default()),
+            size,
+            revision: 0,
+            last_output: None,
+            detected_agent: None,
+            reported: None,
+            exit_code: None,
+            closed: false,
+        }));
+        let (sender, receiver) = sync_channel::<Vec<u8>>(32);
+        let input = Arc::new(Mutex::new(Some(sender)));
+        thread::spawn(move || {
+            while let Ok(bytes) = receiver.recv() {
+                if writer.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // ConPTY can request the cursor position while the child is starting.
+        let terminal_reader = Arc::clone(&terminal);
+        let replies = Arc::downgrade(&input);
+        thread::spawn(move || {
+            let mut buffer = [0_u8; 8192];
+            while let Ok(count) = reader.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                let response = {
+                    let mut terminal = terminal_reader.lock().unwrap();
+                    terminal.parser.process(&buffer[..count]);
+                    terminal.revision += 1;
+                    terminal.last_output = Some(Instant::now());
+                    std::mem::take(&mut terminal.parser.callbacks_mut().response)
+                };
+                if let Some(input) = replies.upgrade().filter(|_| !response.is_empty()) {
+                    if let Some(sender) = input.lock().unwrap().as_ref() {
+                        let _ = sender.try_send(response);
+                    }
+                }
+            }
+        });
+
+        let child = pair.slave.spawn_command(command).context("start terminal command")?;
+        drop(pair.slave);
+        Ok(Self {
+            name,
+            id,
+            pinned_agent,
+            process: Mutex::new(Some(PtyProcess { child, master: pair.master })),
+            terminal,
+            input,
+            attached: AtomicBool::new(false),
+        })
+    }
+
+    pub fn attach(&self) -> Result<Attachment<'_>> {
+        ensure!(
+            !self.attached.swap(true, Ordering::AcqRel),
+            "session {} is already attached",
+            self.name
+        );
+        Ok(Attachment(&self.attached))
+    }
+
+    pub fn info(&self) -> SessionInfo {
+        let terminal = self.terminal.lock().unwrap();
+        let agent = self.pinned_agent.clone().or_else(|| terminal.detected_agent.map(str::to_owned));
+        let status = if let Some(code) = terminal.exit_code {
+            format!("Exited ({code})")
+        } else if let Some(state) = terminal.reported {
+            state.label().to_string()
+        } else if agent.is_none() {
+            "Ready".into()
+        } else if terminal.last_output.is_some_and(|last| last.elapsed() < Duration::from_secs(3)) {
+            "Output".into()
+        } else {
+            "Quiet".into()
+        };
+        SessionInfo {
+            name: self.name.clone(),
+            agent,
+            status,
+            attached: self.attached.load(Ordering::Acquire),
+            exited: terminal.exit_code.is_some(),
+        }
+    }
+
+    pub fn peek(&self) -> String {
+        self.terminal.lock().unwrap().parser.screen().contents()
+    }
+
+    pub fn report(&self, state: AgentState) {
+        self.terminal.lock().unwrap().reported = Some(state);
+    }
+
+    pub fn detect(&self, agent: Option<&'static str>) {
+        self.terminal.lock().unwrap().detected_agent = agent;
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.process.lock().unwrap().as_ref()?.child.process_id()
+    }
+
+    pub fn reap(&self) -> Result<()> {
+        let mut slot = self.process.lock().unwrap();
+        if let Some(process) = slot.as_mut() {
+            if let Some(status) = process.child.try_wait()? {
+                self.input.lock().unwrap().take();
+                drop(slot.take());
+                self.terminal.lock().unwrap().exit_code = Some(status.exit_code());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn close(&self) -> Result<()> {
+        let mut slot = self.process.lock().unwrap();
+        if let Some(process) = slot.as_mut() {
+            if process.child.try_wait()?.is_none() {
+                if let Err(err) = process.child.kill() {
+                    if process.child.try_wait()?.is_none() {
+                        return Err(err).context("end terminal process");
+                    }
+                }
+            }
+            let status = process.child.wait()?;
+            self.input.lock().unwrap().take();
+            drop(slot.take());
+            self.terminal.lock().unwrap().exit_code = Some(status.exit_code());
+        }
+        self.terminal.lock().unwrap().closed = true;
+        Ok(())
+    }
+
+    pub fn mark_closed_if_exited(&self) -> bool {
+        let mut terminal = self.terminal.lock().unwrap();
+        if terminal.exit_code.is_none() {
+            return false;
+        }
+        terminal.closed = true;
+        true
+    }
+
+    pub fn apply(&self, view: &mut View, input: Input) -> Result<Frame> {
+        if let Some(size) = input.size {
+            self.resize(size.bounded())?;
+        }
+        if !input.bytes.is_empty() {
+            ensure!(input.bytes.len() <= 8192, "terminal input chunk is too large");
+            if let Some(sender) = self.input.lock().unwrap().as_ref() {
+                sender.try_send(input.bytes).context("queue terminal input")?;
+            }
+            if view.scrollback != 0 {
+                view.scrollback = 0;
+                view.revision = None;
+            }
+        }
+
+        let mut terminal = self.terminal.lock().unwrap();
+        ensure!(!terminal.closed, "session {} was closed", self.name);
+        let scrollback = view
+            .scrollback
+            .saturating_add_signed(input.scroll as isize)
+            .min(terminal.parser.screen().scrollback_len());
+        let changed = view.revision != Some(terminal.revision) || view.scrollback != scrollback;
+        let screen = if changed {
+            let size = terminal.size;
+            let screen = terminal.parser.screen_mut();
+            let formatted = view.render(screen, size, scrollback);
+            view.revision = Some(terminal.revision);
+            view.scrollback = scrollback;
+            (!formatted.is_empty()).then_some(formatted)
+        } else {
+            None
+        };
+        let screen_state = terminal.parser.screen();
+        Ok(Frame {
+            screen,
+            application_cursor: screen_state.application_cursor(),
+            bracketed_paste: screen_state.bracketed_paste(),
+        })
+    }
+
+    fn resize(&self, size: Size) -> Result<()> {
+        let slot = self.process.lock().unwrap();
+        let mut terminal = self.terminal.lock().unwrap();
+        if size == terminal.size {
+            return Ok(());
+        }
+        terminal.parser.set_size(size.rows, size.cols);
+        terminal.size = size;
+        terminal.revision += 1;
+        drop(terminal);
+        // Keep the output reader free to answer the terminal during the resize.
+        if let Some(process) = slot.as_ref() {
+            process.master.resize(pty_size(size)).context("resize terminal")?;
+        }
+        Ok(())
+    }
+}
+
+impl View {
+    fn render(&mut self, screen: &mut vt100::Screen, size: Size, scrollback: usize) -> String {
+        if scrollback != 0 {
+            self.rendered = None;
+            screen.set_scrollback(scrollback);
+            let mut formatted = screen.contents_formatted();
+            screen.set_scrollback(0);
+            formatted.push_str("\x1b[?25l");
+            return formatted;
+        }
+        if self.size == Some(size) {
+            if let Some(rendered) = &mut self.rendered {
+                let diff = screen.contents_diff(rendered.screen());
+                rendered.process(diff.as_bytes());
+                return diff;
+            }
+        }
+        let formatted = screen.contents_formatted();
+        let mut rendered = vt100::Parser::new(size.rows, size.cols, 0);
+        rendered.process(formatted.as_bytes());
+        self.rendered = Some(rendered);
+        self.size = Some(size);
+        formatted
+    }
+}
+
+fn pty_size(size: Size) -> PtySize {
+    PtySize {
+        rows: size.rows.get(),
+        cols: size.cols.get(),
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn prepare_command(launch: Launch, name: &str, id: &str) -> Result<(CommandBuilder, Option<String>)> {
+    ensure!(launch.cwd.is_absolute() && launch.cwd.is_dir(), "working directory is unavailable");
+    if let Some(agent) = &launch.agent {
+        ensure!(
+            !agent.trim().is_empty() && agent.len() <= 24
+                && agent.bytes().all(|byte| byte.is_ascii_alphanumeric() || b" -_.".contains(&byte)),
+            "agent labels can have up to 24 letters, numbers, spaces, dots, hyphens, or underscores"
+        );
+    }
+    let mut argv = if launch.claude { agents::claude_command(launch.command)? } else { launch.command };
+    let pinned_agent = launch.agent.or_else(|| {
+        argv.first().and_then(|arg| agents::agent_name(arg)).map(str::to_owned)
+    });
+    if argv.is_empty() {
+        #[cfg(windows)]
+        argv.extend(["powershell.exe".into(), "-NoLogo".into()]);
+        #[cfg(unix)]
+        argv.push(
+            launch.env.iter().find(|(key, value)| key == "SHELL" && !value.is_empty())
+                .map_or("/bin/sh", |(_, value)| value.as_str())
+                .to_string()
+        );
+    }
+    ensure!(
+        !argv[0].is_empty() && argv.iter().all(|arg| !arg.contains('\0')),
+        "invalid terminal command"
+    );
+    let mut command = CommandBuilder::from_argv(argv.into_iter().map(Into::into).collect());
+    command.cwd(&launch.cwd);
+    command.env_clear();
+    for (key, value) in launch.env {
+        if !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0') {
+            command.env(key, value);
+        }
+    }
+    command.env("TERM", "xterm-256color");
+    command.env("SHELLKEEP_SESSION", name);
+    command.env("SHELLKEEP_SESSION_ID", id);
+    command.env("SHELLKEEP_STATE_DIR", protocol::state_dir()?);
+    command.env("SHELLKEEP_EXE", std::env::current_exe()?);
+    #[cfg(windows)]
+    prepare_windows_command(&mut command, &launch.cwd);
+    Ok((command, pinned_agent))
+}
+
+#[cfg(windows)]
+fn prepare_windows_command(command: &mut CommandBuilder, cwd: &std::path::Path) {
+    use std::path::Path;
+
+    let argv = command.get_argv();
+    let program = Path::new(&argv[0]);
+    let extensions = command.get_env("PATHEXT").unwrap_or(std::ffi::OsStr::new(".EXE;.CMD;.BAT"));
+    let extensions: Vec<_> = std::env::split_paths(extensions).collect();
+    let paths = command.get_env("PATH").into_iter().flat_map(std::env::split_paths);
+    let locations = std::iter::once(cwd.to_path_buf()).chain(paths.map(|path| cwd.join(path)));
+    let resolved = locations.map(|path| path.join(program)).find_map(|candidate| {
+        if candidate.is_file() {
+            Some(candidate)
+        } else if program.extension().is_none() {
+            extensions
+                .iter()
+                .filter_map(|ext| ext.to_str()?.strip_prefix('.'))
+                .map(|ext| candidate.with_extension(ext))
+                .find(|path| path.is_file())
+        } else {
+            None
+        }
+    });
+    let Some(path) = resolved else {
+        return;
+    };
+    let extension = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    if matches!(extension.as_str(), "cmd" | "bat" | "ps1") {
+        let args: Vec<_> = argv.iter().skip(1).map(|arg| arg.to_string_lossy()).collect();
+        let spec = serde_json::json!({ "program": path, "args": args });
+        command.env("SHELLKEEP_COMMAND", spec.to_string());
+        *command.get_argv_mut() = [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-Command",
+            "$spec = ConvertFrom-Json $env:SHELLKEEP_COMMAND; Remove-Item Env:SHELLKEEP_COMMAND; \
+             $arguments = @($spec.args); & $spec.program @arguments; $ok = $?; \
+             if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; if (-not $ok) { exit 1 }",
+        ].into_iter().map(Into::into).collect();
+    } else {
+        command.get_argv_mut()[0] = path.into_os_string();
+    }
+}
+
+#[derive(Default)]
+struct TerminalQueries {
+    response: Vec<u8>,
+}
+
+impl vt100::Callbacks for TerminalQueries {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        prefix: Option<u8>,
+        _: Option<u8>,
+        params: &[&[u16]],
+        command: char,
+    ) {
+        let parameter = params.first().and_then(|part| part.first().copied()).unwrap_or(0);
+        match (prefix, command, parameter) {
+            (None, 'n', 5) => self.response.extend_from_slice(b"\x1b[0n"),
+            (None | Some(b'?'), 'n', 6) => {
+                let (row, col) = screen.cursor_position();
+                let marker = if prefix == Some(b'?') { "?" } else { "" };
+                self.response.extend_from_slice(format!("\x1b[{marker}{};{}R", row + 1, col + 1).as_bytes());
+            }
+            (None, 'c', 0) => self.response.extend_from_slice(b"\x1b[?1;2c"),
+            (Some(b'>'), 'c', 0) => self.response.extend_from_slice(b"\x1b[>0;0;0c"),
+            (None, 't', 18) => {
+                let (rows, cols) = screen.size();
+                self.response.extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes());
+            }
+            _ => {}
+        }
+    }
+}

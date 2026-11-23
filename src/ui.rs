@@ -1,0 +1,382 @@
+mod view;
+
+use crate::{
+    clean_exited,
+    launch,
+    protocol::{self, Connection, Frame, Input, Reply, Request, SessionInfo, Size},
+    sessions,
+};
+use anyhow::{Context, Result, bail, ensure};
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    style::ResetColor,
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{backend::CrosstermBackend, layout::Rect, widgets::ListState};
+use std::{
+    io::{self, IsTerminal},
+    time::{Duration, Instant},
+};
+
+const REFRESH: Duration = Duration::from_millis(500);
+const FRAME_INTERVAL: Duration = Duration::from_millis(28);
+
+struct Terminal;
+
+impl Terminal {
+    fn enter() -> Result<Self> {
+        ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "this command needs an interactive terminal. Use ty ls or ty peek for text output"
+        );
+        terminal::enable_raw_mode()?;
+        let guard = Self;
+        execute!(io::stdout(), EnterAlternateScreen, Hide, Clear(ClearType::All))?;
+        let _ = execute!(io::stdout(), EnableBracketedPaste);
+        Ok(guard)
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), ResetColor, LeaveAlternateScreen, Show);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+pub fn dashboard() -> Result<()> {
+    run(None)
+}
+
+pub fn attach(name: &str) -> Result<()> {
+    run(Some(name))
+}
+
+fn run(initial_session: Option<&str>) -> Result<()> {
+    let _restore = Terminal::enter()?;
+    let mut terminal = ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let size = terminal.size()?;
+    let mut area = Rect::new(0, 0, size.width, size.height);
+    let mut dashboard = Dashboard::new()?;
+    let direct_attach = initial_session.is_some();
+    if let Some(name) = initial_session {
+        dashboard.open(name, view::pane_size(area))?;
+    }
+    let mut refresh = Instant::now() + REFRESH;
+    let mut redraw = true;
+
+    loop {
+        if redraw {
+            terminal.draw(|frame| view::draw(frame, &mut dashboard, direct_attach))?;
+        }
+        redraw = false;
+        let until_refresh = refresh.saturating_duration_since(Instant::now());
+        let wait = if dashboard.pane.is_some() {
+            FRAME_INTERVAL.min(until_refresh)
+        } else {
+            until_refresh
+        };
+
+        let mut input = Input::default();
+        let mut paste = None;
+        if event::poll(wait)? {
+            match event::read()? {
+                Event::Resize(_, _) => {
+                    let size = terminal.size()?;
+                    area = Rect::new(0, 0, size.width, size.height);
+                    redraw = true;
+                }
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if let Some(pane) = &dashboard.pane {
+                        if key.code == KeyCode::Char('g') && key.modifiers == KeyModifiers::CONTROL {
+                            dashboard.detach()?;
+                            if direct_attach {
+                                return Ok(());
+                            }
+                            redraw = true;
+                        } else {
+                            input = terminal_input(key, pane.size, pane.frame.application_cursor);
+                        }
+                    } else {
+                        if dashboard.menu_key(key, view::pane_size(area)) {
+                            return Ok(());
+                        }
+                        redraw = true;
+                    }
+                }
+                Event::Paste(text) => paste = Some(text),
+                _ => {}
+            }
+        }
+
+        if Instant::now() >= refresh {
+            redraw |= dashboard.refresh()?;
+            if dashboard.pane_exited() {
+                dashboard.detach()?;
+                if direct_attach {
+                    return Ok(());
+                }
+                redraw = true;
+            }
+            refresh = Instant::now() + REFRESH;
+        }
+
+        if let Some(pane) = &mut dashboard.pane {
+            let size = view::pane_size(area);
+            match pane.update(size, input, paste) {
+                Ok(changed) => redraw |= changed,
+                Err(err) if direct_attach => return Err(err),
+                Err(err) => {
+                    dashboard.pane = None;
+                    dashboard.notice = Some(format!("{err:#}"));
+                    redraw = true;
+                }
+            }
+        }
+    }
+}
+
+struct Dashboard {
+    sessions: Vec<SessionInfo>,
+    selection: ListState,
+    pane: Option<Pane>,
+    notice: Option<String>,
+}
+
+impl Dashboard {
+    fn new() -> Result<Self> {
+        let mut dashboard = Self {
+            sessions: Vec::new(),
+            selection: ListState::default(),
+            pane: None,
+            notice: None,
+        };
+        dashboard.refresh()?;
+        Ok(dashboard)
+    }
+
+    fn refresh(&mut self) -> Result<bool> {
+        let attached = self.pane.as_ref().map(|pane| pane.name.as_str());
+        let updated = sessions(attached)?;
+        if updated == self.sessions {
+            return Ok(false);
+        }
+        let old_index = self.selection.selected().unwrap_or_default();
+        let index = self.sessions.get(old_index)
+            .and_then(|current| updated.iter().position(|entry| entry.name == current.name))
+            .unwrap_or_else(|| old_index.min(updated.len().saturating_sub(1)));
+        self.selection.select((!updated.is_empty()).then_some(index));
+        self.sessions = updated;
+        Ok(true)
+    }
+
+    fn open(&mut self, name: &str, size: Size) -> Result<()> {
+        let index = self.sessions.iter().position(|session| session.name == name)
+            .with_context(|| format!("no session named {name}"))?;
+        let session = &self.sessions[index];
+        self.pane = Some(Pane::open(session, size)?);
+        self.selection.select(Some(index));
+        self.notice = None;
+        Ok(())
+    }
+
+    fn detach(&mut self) -> Result<()> {
+        if let Some(mut pane) = self.pane.take() {
+            pane.connection.send(&Input { detach: true, ..Input::default() })?;
+            pane.connection.reply()?;
+        }
+        Ok(())
+    }
+
+    fn pane_exited(&self) -> bool {
+        self.pane.as_ref().is_some_and(|pane| {
+            pane.was_running && self.sessions.iter().any(|session| {
+                session.name == pane.name && session.exited
+            })
+        })
+    }
+
+    fn menu_key(&mut self, key: KeyEvent, size: Size) -> bool {
+        let index = self.selection.selected().unwrap_or_default();
+        let last = self.sessions.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'Q') => return true,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
+            KeyCode::Up | KeyCode::Char('k') => self.select(index.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.select((index + 1).min(last)),
+            KeyCode::Home => self.select(0),
+            KeyCode::End => self.select(last),
+            KeyCode::Char('x' | 'X') => {
+                let result = clean_exited().and_then(|message| self.refresh().map(|_| message));
+                self.notice = Some(match result {
+                    Ok(message) => message.into(),
+                    Err(err) => format!("{err:#}"),
+                });
+            }
+            KeyCode::Enter => {
+                if let Some(name) = self.sessions.get(index).map(|session| session.name.clone()) {
+                    if let Err(err) = self.open(&name, size) {
+                        self.notice = Some(format!("{err:#}"));
+                    }
+                }
+            }
+            KeyCode::Char('n' | 'N' | 'c' | 'C') => {
+                let claude = matches!(key.code, KeyCode::Char('c' | 'C'));
+                let result = launch(None, None, Vec::new(), claude).and_then(|name| {
+                    self.refresh()?;
+                    self.open(&name, size)
+                });
+                if let Err(err) = result {
+                    self.notice = Some(format!("{err:#}"));
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn select(&mut self, index: usize) {
+        if !self.sessions.is_empty() {
+            self.selection.select(Some(index));
+            self.notice = None;
+        }
+    }
+}
+
+struct Pane {
+    name: String,
+    was_running: bool,
+    connection: Connection,
+    size: Size,
+    screen: vt100::Parser,
+    frame: Frame,
+}
+
+impl Pane {
+    fn open(session: &SessionInfo, size: Size) -> Result<Self> {
+        let name = session.name.clone();
+        let request = Request::Attach { name: name.clone() };
+        let mut connection = protocol::open(request, false)?.context("no session server is running")?;
+        ensure!(matches!(connection.reply()?, Reply::Ok), "unexpected attach response");
+        let mut screen = vt100::Parser::new(size.rows, size.cols, 0);
+        let frame = read_screen(&mut connection, &mut screen, Input {
+            size: Some(size),
+            ..Input::default()
+        })?;
+        Ok(Self { name, was_running: !session.exited, connection, size, screen, frame })
+    }
+
+    fn update(&mut self, size: Size, mut input: Input, paste: Option<String>) -> Result<bool> {
+        if size != self.size {
+            self.screen = vt100::Parser::new(size.rows, size.cols, 0);
+            self.size = size;
+            input.size = Some(size);
+        }
+        let mut changed = self.read(input)?;
+        if let Some(text) = paste {
+            let bytes = if self.frame.bracketed_paste {
+                format!("\x1b[200~{text}\x1b[201~").into_bytes()
+            } else {
+                text.into_bytes()
+            };
+            for chunk in bytes.chunks(4096) {
+                changed |= self.read(Input { bytes: chunk.to_vec(), ..Input::default() })?;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn read(&mut self, input: Input) -> Result<bool> {
+        self.frame = read_screen(&mut self.connection, &mut self.screen, input)?;
+        Ok(self.frame.screen.is_some())
+    }
+}
+
+fn read_screen(connection: &mut Connection, screen: &mut vt100::Parser, input: Input) -> Result<Frame> {
+    connection.send(&input)?;
+    let Reply::Frame(frame) = connection.reply()? else {
+        bail!("unexpected terminal response");
+    };
+    if let Some(output) = &frame.screen {
+        screen.process(output.as_bytes());
+    }
+    Ok(frame)
+}
+
+fn terminal_input(key: KeyEvent, size: Size, application_cursor: bool) -> Input {
+    if key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+        let page = i32::from(size.rows.get().saturating_sub(1).max(1));
+        return Input {
+            scroll: if key.code == KeyCode::PageUp { page } else { -page },
+            ..Input::default()
+        };
+    }
+    Input { bytes: key_bytes(key, application_cursor), ..Input::default() }
+}
+
+fn key_bytes(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let modifiers = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    match key.code {
+        KeyCode::Char(ch) => {
+            let mut bytes = Vec::with_capacity(5);
+            if alt {
+                bytes.push(27);
+            }
+            let upper = ch.to_ascii_uppercase();
+            if ctrl && ('@'..='_').contains(&upper) {
+                bytes.push(upper as u8 & 0x1f);
+            } else if ctrl && ch == ' ' {
+                bytes.push(0);
+            } else {
+                let mut utf8 = [0; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+            }
+            bytes
+        }
+        KeyCode::Enter => with_alt(b'\r', alt),
+        KeyCode::Tab => with_alt(b'\t', alt),
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Backspace => with_alt(if ctrl { 8 } else { 127 }, alt),
+        KeyCode::Esc => vec![27],
+        KeyCode::Up => cursor_key('A', modifiers, application_cursor),
+        KeyCode::Down => cursor_key('B', modifiers, application_cursor),
+        KeyCode::Right => cursor_key('C', modifiers, application_cursor),
+        KeyCode::Left => cursor_key('D', modifiers, application_cursor),
+        KeyCode::Home => cursor_key('H', modifiers, application_cursor),
+        KeyCode::End => cursor_key('F', modifiers, application_cursor),
+        KeyCode::F(number @ 1..=4) => cursor_key(char::from(b'P' + number - 1), modifiers, true),
+        KeyCode::F(number @ 5..=12) => tilde_key([15, 17, 18, 19, 20, 21, 23, 24][usize::from(number - 5)], modifiers),
+        KeyCode::Insert => tilde_key(2, modifiers),
+        KeyCode::Delete => tilde_key(3, modifiers),
+        KeyCode::PageUp => tilde_key(5, modifiers),
+        KeyCode::PageDown => tilde_key(6, modifiers),
+        _ => Vec::new(),
+    }
+}
+
+fn with_alt(byte: u8, alt: bool) -> Vec<u8> {
+    if alt { vec![27, byte] } else { vec![byte] }
+}
+
+fn cursor_key(suffix: char, modifiers: u8, application: bool) -> Vec<u8> {
+    if modifiers != 1 {
+        format!("\x1b[1;{modifiers}{suffix}").into_bytes()
+    } else {
+        let prefix = if application { 'O' } else { '[' };
+        format!("\x1b{prefix}{suffix}").into_bytes()
+    }
+}
+
+fn tilde_key(number: u8, modifiers: u8) -> Vec<u8> {
+    if modifiers == 1 {
+        format!("\x1b[{number}~").into_bytes()
+    } else {
+        format!("\x1b[{number};{modifiers}~").into_bytes()
+    }
+}
