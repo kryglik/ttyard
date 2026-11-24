@@ -1,11 +1,12 @@
 use crate::{
-    agents, claude,
+    agents, claude, location,
     protocol::{self, AgentState, Frame, Input, Launch, MouseTracking, SessionInfo, Size},
 };
 use anyhow::{Context, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -19,6 +20,7 @@ pub struct Session {
     pub name: String,
     pub id: String,
     pinned_agent: Option<String>,
+    directory_title: bool,
     process: Mutex<Option<PtyProcess>>,
     terminal: Arc<Mutex<Terminal>>,
     input: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
@@ -32,6 +34,8 @@ struct PtyProcess {
 
 struct Terminal {
     parser: vt100::Parser<TerminalQueries>,
+    cwd: PathBuf,
+    git_branch: Option<String>,
     size: Size,
     revision: u64,
     last_output: Option<Instant>,
@@ -63,12 +67,16 @@ impl Session {
     pub fn start(name: String, launch: Launch) -> Result<Self> {
         let id: String = protocol::random_token()?.iter().map(|byte| format!("{byte:02x}")).collect();
         let size = launch.size.bounded();
+        let cwd = launch.cwd.clone();
+        let directory_title = launch.name.is_none();
         let (command, pinned_agent) = prepare_command(launch, &name, &id)?;
         let pair = native_pty_system().openpty(pty_size(size)).context("open terminal")?;
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
         let terminal = Arc::new(Mutex::new(Terminal {
             parser: vt100::Parser::new_with_callbacks(size.rows, size.cols, 500, TerminalQueries::default()),
+            git_branch: location::git_branch(&cwd),
+            cwd,
             size,
             revision: 0,
             last_output: None,
@@ -120,6 +128,7 @@ impl Session {
             name,
             id,
             pinned_agent,
+            directory_title,
             process: Mutex::new(Some(PtyProcess { child, master: pair.master })),
             terminal,
             input,
@@ -158,6 +167,11 @@ impl Session {
         };
         SessionInfo {
             name: self.name.clone(),
+            directory_name: self.directory_title.then(|| {
+                terminal.cwd.file_name().unwrap_or(terminal.cwd.as_os_str())
+                    .to_string_lossy().replace(char::is_control, " ")
+            }),
+            git_branch: terminal.git_branch.clone(),
             agent,
             status,
             attached: self.attached.load(Ordering::Acquire),
@@ -183,6 +197,25 @@ impl Session {
         terminal.detected_agent = agent;
         terminal.observed = state;
         terminal.update_claude_activity(status_changed);
+    }
+
+    pub fn refresh_location(&self, process_cwd: Option<&Path>) {
+        let cwd = {
+            let terminal = self.terminal.lock().unwrap();
+            let process_cwd = process_cwd.filter(|cwd| cwd.is_absolute());
+            let reported = terminal.parser.callbacks().cwd.as_deref();
+            #[cfg(windows)]
+            let cwd = reported.or(process_cwd);
+            #[cfg(unix)]
+            let cwd = process_cwd.or(reported);
+            cwd.unwrap_or(&terminal.cwd).to_path_buf()
+        };
+        let git_branch = location::git_branch(&cwd);
+        let mut terminal = self.terminal.lock().unwrap();
+        if !terminal.closed {
+            terminal.cwd = cwd;
+            terminal.git_branch = git_branch;
+        }
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -375,7 +408,13 @@ fn prepare_command(launch: Launch, name: &str, id: &str) -> Result<(CommandBuild
     });
     if argv.is_empty() {
         #[cfg(windows)]
-        argv.extend(["powershell.exe".into(), "-NoLogo".into()]);
+        argv.extend([
+            "powershell.exe".into(),
+            "-NoLogo".into(),
+            "-NoExit".into(),
+            "-Command".into(),
+            location::POWERSHELL_PROMPT.into(),
+        ]);
         #[cfg(unix)]
         argv.push(
             launch.env.iter().find(|(key, value)| key == "SHELL" && !value.is_empty())
@@ -453,9 +492,25 @@ fn prepare_windows_command(command: &mut CommandBuilder, cwd: &std::path::Path) 
 #[derive(Default)]
 struct TerminalQueries {
     response: Vec<u8>,
+    cwd: Option<PathBuf>,
 }
 
 impl vt100::Callbacks for TerminalQueries {
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        let [b"9", b"9", parts @ ..] = params else {
+            return;
+        };
+        let bytes = parts.join(&b';');
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        let text = text.strip_prefix('"').and_then(|text| text.strip_suffix('"')).unwrap_or(text);
+        let cwd = Path::new(text);
+        if cwd.is_absolute() {
+            self.cwd = Some(cwd.to_path_buf());
+        }
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,

@@ -108,6 +108,10 @@ impl Default for Size {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub name: String,
+    #[serde(default)]
+    pub directory_name: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub agent: Option<String>,
     pub status: String,
     pub attached: bool,

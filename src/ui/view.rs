@@ -37,17 +37,39 @@ impl Layout {
         Rect::new(area.x, area.y + 2, area.width - 1, area.height - 2)
     }
 
-    pub fn visible_sessions(&self) -> usize {
-        usize::from(self.session_rows().height / 2)
+    fn sessions_that_fit<'a>(&self, sessions: impl Iterator<Item = &'a SessionInfo>) -> usize {
+        let capacity = self.session_rows().height;
+        let mut used = 0;
+        sessions.take_while(|session| {
+            used += session_height(session);
+            used <= capacity
+        }).count()
     }
 
-    pub fn session_at(&self, position: Position, offset: usize) -> Option<usize> {
+    pub fn visible_sessions(&self, sessions: &[SessionInfo], offset: usize) -> usize {
+        self.sessions_that_fit(sessions.iter().skip(offset))
+    }
+
+    pub fn scroll_limit(&self, sessions: &[SessionInfo]) -> usize {
+        sessions.len() - self.sessions_that_fit(sessions.iter().rev())
+    }
+
+    pub fn session_at(&self, position: Position, sessions: &[SessionInfo], offset: usize) -> Option<usize> {
         let rows = self.session_rows();
         if !rows.contains(position) {
             return None;
         }
-        let item = usize::from((position.y - rows.y) / 2);
-        (item < self.visible_sessions()).then_some(offset + item)
+        let mut used = 0;
+        for (index, session) in sessions.iter().enumerate().skip(offset) {
+            used += session_height(session);
+            if used > rows.height {
+                break;
+            }
+            if position.y - rows.y < used {
+                return Some(index);
+            }
+        }
+        None
     }
 }
 
@@ -123,7 +145,7 @@ fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboar
         if active.is_some() {
             *state.selected_mut() = None;
         }
-        *state.offset_mut() = state.offset().min(dashboard.sessions.len().saturating_sub(layout.visible_sessions()));
+        *state.offset_mut() = state.offset().min(layout.scroll_limit(&dashboard.sessions));
         frame.render_stateful_widget(
             list.style(Style::new().fg(Color::Gray)),
             layout.session_rows(),
@@ -131,6 +153,10 @@ fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboar
         );
         *dashboard.selection.offset_mut() = state.offset();
     }
+}
+
+fn session_height(session: &SessionInfo) -> u16 {
+    2 + u16::from(session.git_branch.is_some())
 }
 
 fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
@@ -159,10 +185,14 @@ fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
         Some(agent) => vec![status, separator, Span::styled(agent, Style::new().fg(Color::Gray))],
         None => vec![status],
     };
-    let item = ListItem::new(vec![
-        Line::styled(&session.name, Style::new().fg(Color::White)),
-        Line::from(details),
-    ]);
+    let title = session.directory_name.as_deref().unwrap_or(&session.name);
+    let mut lines = Vec::with_capacity(usize::from(session_height(session)));
+    lines.push(Line::styled(title, Style::new().fg(Color::White)));
+    if let Some(branch) = &session.git_branch {
+        lines.push(Line::styled(branch, Style::new().fg(Color::Blue)));
+    }
+    lines.push(Line::from(details));
+    let item = ListItem::new(lines);
     if active {
         item.style(Style::new().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD))
     } else {
@@ -237,35 +267,51 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_item_shows_claude_and_its_status() {
+    fn sidebar_item_shows_folder_branch_and_agent_status() {
         let session = SessionInfo {
-            name: "project".to_string(),
+            name: "shell-1".to_string(),
+            directory_name: Some("project".to_string()),
+            git_branch: Some("feature/sidebar".to_string()),
             agent: Some(CLAUDE_CODE.to_string()),
             status: "Waiting for you".to_string(),
             attached: false,
             exited: false,
         };
-        let mut terminal = Terminal::new(TestBackend::new(20, 2)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
         terminal
             .draw(|frame| {
                 frame.render_widget(List::new([session_item(&session, false)]), frame.area());
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let status: String = (0..20).map(|x| buffer[(x, 1)].symbol()).collect();
-        assert_eq!(status.trim_end(), "Claude · Waiting");
-        assert_eq!(buffer[(9, 1)].fg, Color::Yellow);
+        let row = |y| (0..20).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        assert_eq!(row(0).trim_end(), "project");
+        assert_eq!(row(1).trim_end(), "feature/sidebar");
+        assert_eq!(row(2).trim_end(), "Claude · Waiting");
+        assert_eq!(buffer[(9, 2)].fg, Color::Yellow);
     }
 
     #[test]
     fn sidebar_clicks_match_the_scrolled_session_rows() {
-        let layout = Layout::new(Rect::new(0, 0, 80, 24)).unwrap();
-        let offset = 4;
-        assert_eq!(layout.session_at(Position::new(3, 1), offset), None);
-        assert_eq!(layout.session_at(Position::new(3, 2), offset), Some(4));
-        assert_eq!(layout.session_at(Position::new(3, 3), offset), Some(4));
-        assert_eq!(layout.session_at(Position::new(3, 4), offset), Some(5));
-        assert_eq!(layout.session_at(Position::new(30, 4), offset), None);
-        assert_eq!(layout.session_at(Position::new(3, 22), offset), None);
+        let layout = Layout::new(Rect::new(0, 0, 80, 10)).unwrap();
+        let sessions: Vec<_> = (0..4).map(|index| SessionInfo {
+            name: format!("shell-{index}"),
+            directory_name: None,
+            git_branch: (index % 2 == 1).then(|| "main".to_string()),
+            agent: None,
+            status: "Ready".to_string(),
+            attached: false,
+            exited: false,
+        }).collect();
+        let offset = 1;
+        assert_eq!(layout.visible_sessions(&sessions, offset), 2);
+        assert_eq!(layout.scroll_limit(&sessions), 2);
+        assert_eq!(layout.session_at(Position::new(3, 1), &sessions, offset), None);
+        assert_eq!(layout.session_at(Position::new(3, 2), &sessions, offset), Some(1));
+        assert_eq!(layout.session_at(Position::new(3, 3), &sessions, offset), Some(1));
+        assert_eq!(layout.session_at(Position::new(3, 4), &sessions, offset), Some(1));
+        assert_eq!(layout.session_at(Position::new(3, 5), &sessions, offset), Some(2));
+        assert_eq!(layout.session_at(Position::new(30, 5), &sessions, offset), None);
+        assert_eq!(layout.session_at(Position::new(3, 7), &sessions, offset), None);
     }
 }

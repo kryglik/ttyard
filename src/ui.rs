@@ -202,8 +202,8 @@ impl Dashboard {
         self.detach()?;
         self.pane = Some(next);
         self.selection.select(Some(index));
-        let visible = view::Layout::new(area).map_or(1, |layout| layout.visible_sessions());
-        let offset = self.selection.offset().clamp(index.saturating_sub(visible.saturating_sub(1)), index);
+        let first = view::Layout::new(area).map_or(index, |layout| layout.scroll_limit(&self.sessions[..=index]));
+        let offset = self.selection.offset().clamp(first, index);
         *self.selection.offset_mut() = offset;
         self.notice = None;
         Ok(())
@@ -286,30 +286,31 @@ impl Dashboard {
         }
         let changed = match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(index) = layout.session_at(position, self.selection.offset()) {
+                if let Some(index) = layout.session_at(position, &self.sessions, self.selection.offset()) {
                     self.open_selected(index, area);
                     true
                 } else {
                     false
                 }
             }
-            MouseEventKind::ScrollUp => self.scroll_sidebar(-1, layout.visible_sessions()),
-            MouseEventKind::ScrollDown => self.scroll_sidebar(1, layout.visible_sessions()),
+            MouseEventKind::ScrollUp => self.scroll_sidebar(-1, &layout),
+            MouseEventKind::ScrollDown => self.scroll_sidebar(1, &layout),
             _ => false,
         };
         (Input::default(), changed)
     }
 
-    fn scroll_sidebar(&mut self, amount: isize, visible: usize) -> bool {
+    fn scroll_sidebar(&mut self, amount: isize, layout: &view::Layout) -> bool {
         let previous = self.selection.offset();
-        let offset = previous.saturating_add_signed(amount).min(self.sessions.len().saturating_sub(visible));
+        let offset = previous.saturating_add_signed(amount).min(layout.scroll_limit(&self.sessions));
         if previous == offset {
             return false;
         }
         if self.pane.is_none()
             && let Some(selected) = self.selection.selected()
         {
-            self.select(selected.clamp(offset, offset + visible - 1));
+            let visible = layout.visible_sessions(&self.sessions, offset);
+            self.select(selected.clamp(offset, offset + visible.saturating_sub(1)));
         }
         *self.selection.offset_mut() = offset;
         true

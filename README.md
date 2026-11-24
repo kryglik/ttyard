@@ -30,6 +30,8 @@ TTYard starts PowerShell by default.
 
 The left sidebar shows sessions and agent status while the active terminal is open on the right. Press **Ctrl+G** to detach and focus the sidebar. Use **↑** and **↓** to choose a session and **Enter** to attach. Press **N** to open a shell, **C** for Claude Code, or **Q** to quit from the sidebar.
 
+Auto-named sessions use the current folder name as their sidebar label. The current Git branch appears beneath the title in a checkout.
+
 Click a session in the sidebar to switch to it. Use the mouse wheel over the sidebar to scroll the session list, or over the terminal to scroll its history. Programs that enable mouse tracking receive mouse input in the active pane when it is managed by the updated background server. In Windows Terminal, hold **Shift** while dragging to select text. [Windows Terminal selection](https://learn.microsoft.com/en-us/windows/terminal/selection)
 
 Inside a terminal, **Shift+Page Up** and **Shift+Page Down** scroll through its history. When the shell exits, focus returns to the sidebar. Select an exited session and press **Enter** to review its last screen.

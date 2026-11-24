@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use serde_json::{Map, json};
-use std::{collections::HashMap, ffi::OsStr};
+use std::{collections::HashMap, ffi::OsStr, path::Path};
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const CLAUDE_CODE: &str = "Claude Code";
@@ -106,6 +106,12 @@ impl AgentProcesses {
             true,
             ProcessRefreshKind::nothing(),
         );
+        let root_pids: Vec<_> = roots.iter().copied().map(Pid::from_u32).collect();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&root_pids),
+            false,
+            ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
+        );
 
         let mut descendants = HashMap::<Pid, Vec<Pid>>::new();
         for (pid, process) in system.processes() {
@@ -165,6 +171,10 @@ impl AgentProcesses {
                     })
             })
             .collect()
+    }
+
+    pub fn cwd(&self, pid: u32) -> Option<&Path> {
+        self.system.as_ref()?.process(Pid::from_u32(pid))?.cwd()
     }
 }
 

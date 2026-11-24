@@ -81,8 +81,8 @@ mod tests {
             names: ["shell".into(), "finished".into()].into(),
         };
         let mut sessions = vec![
-            SessionInfo { name: "shell".into(), agent: None, status: "Ready".into(), attached: false, exited: false },
-            SessionInfo { name: "finished".into(), agent: None, status: "Exited (0)".into(), attached: false, exited: true },
+            SessionInfo { name: "shell".into(), directory_name: None, git_branch: None, agent: None, status: "Ready".into(), attached: false, exited: false },
+            SessionInfo { name: "finished".into(), directory_name: None, git_branch: None, agent: None, status: "Exited (0)".into(), attached: false, exited: true },
         ];
         dismissed.filter([2; 32], None, &mut sessions);
         assert_eq!(sessions.len(), 2);

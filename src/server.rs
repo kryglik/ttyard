@@ -143,11 +143,11 @@ impl Server {
         }
     }
 
-    fn create(&self, mut launch: Launch) -> Result<String> {
+    fn create(&self, launch: Launch) -> Result<String> {
         let mut sessions = self.sessions.lock().unwrap();
         ensure!(!self.stopping.load(Ordering::Acquire), "the session server is stopping");
-        let name = match launch.name.take() {
-            Some(name) => name,
+        let name = match &launch.name {
+            Some(name) => name.clone(),
             None => {
                 let prefix = if launch.claude { "claude" } else { "shell" };
                 (1..).map(|number| format!("{prefix}-{number}"))
@@ -193,6 +193,7 @@ impl Server {
                     agent,
                     agent.and_then(|agent| claude.state(agent)),
                 );
+                session.refresh_location(processes.cwd(pid));
             }
             thread::park_timeout(Duration::from_millis(650));
         }

@@ -2,6 +2,7 @@ mod agents;
 mod claude;
 mod ipc;
 mod legacy_cleanup;
+mod location;
 mod protocol;
 mod server;
 mod session;
