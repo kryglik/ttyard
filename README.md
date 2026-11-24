@@ -15,7 +15,7 @@ cargo build --release --locked
 ./target/release/yd
 ```
 
-TTYard starts the shell in `$SHELL` or uses `/bin/sh` when `$SHELL` is unset. The GitLab Linux job runs the tests and saves the Debian Bookworm build as a job artifact for the runner's architecture.
+TTYard starts the shell in `$SHELL` or uses `/bin/sh` when `$SHELL` is unset.
 
 ### Windows
 
