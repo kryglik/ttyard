@@ -97,7 +97,15 @@ impl Server {
                 let sessions = self.sessions.lock().unwrap().values().map(|session| session.info()).collect();
                 conn.send(&Reply::Sessions(sessions))
             }
-            Request::Peek { name } => conn.send(&Reply::Screen(self.find(&name)?.peek())),
+            Request::Peek { name, formatted } => {
+                let session = self.find(&name)?;
+                let reply = if formatted {
+                    Reply::Snapshot(session.snapshot())
+                } else {
+                    Reply::Screen(session.peek())
+                };
+                conn.send(&reply)
+            }
             Request::Attach { name } => {
                 let session = self.find(&name)?;
                 let attachment = session.attach()?;

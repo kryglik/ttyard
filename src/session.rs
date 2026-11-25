@@ -1,6 +1,6 @@
 use crate::{
     agents, claude, location,
-    protocol::{self, AgentState, Frame, Input, Launch, MouseTracking, SessionInfo, Size},
+    protocol::{self, AgentState, Frame, Input, Launch, MouseTracking, ScreenSnapshot, SessionInfo, Size},
 };
 use anyhow::{Context, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -181,6 +181,10 @@ impl Session {
 
     pub fn peek(&self) -> String {
         self.terminal.lock().unwrap().parser.screen().contents()
+    }
+
+    pub fn snapshot(&self) -> ScreenSnapshot {
+        ScreenSnapshot::from_screen(self.terminal.lock().unwrap().parser.screen())
     }
 
     pub fn report(&self, state: AgentState) {

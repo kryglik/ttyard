@@ -28,13 +28,13 @@ TTYard starts PowerShell by default.
 
 ## Dashboard
 
-The left sidebar shows sessions and agent status while the active terminal is open on the right. Press **Ctrl+G** to detach and focus the sidebar. Use **↑** and **↓** to choose a session and **Enter** to attach. Press **N** to open a shell, **C** for Claude Code, or **Q** to quit from the sidebar.
+The left sidebar shows sessions and agent status. In the dashboard, press **Ctrl+G** to focus the sidebar while keeping the terminal in view. Use **↑** and **↓** to preview sessions, then press **Enter** to attach and send input. Press **N** to open a shell, **C** for Claude Code, or **Q** to quit from the sidebar.
 
 Auto-named sessions use the current folder name as their sidebar label. The current Git branch appears beneath the title in a checkout.
 
-Click a session in the sidebar to switch to it. Use the mouse wheel over the sidebar to scroll the session list, or over the terminal to scroll its history. Programs that enable mouse tracking receive mouse input in the active pane when it is managed by the updated background server. In Windows Terminal, hold **Shift** while dragging to select text. [Windows Terminal selection](https://learn.microsoft.com/en-us/windows/terminal/selection)
+Click a session in the sidebar to switch to it. Use the mouse wheel over the sidebar to scroll the session list, or over an attached terminal to scroll its history. Programs that enable mouse tracking receive mouse input in the active pane when it is managed by the updated background server. In Windows Terminal, hold **Shift** while dragging to select text. [Windows Terminal selection](https://learn.microsoft.com/en-us/windows/terminal/selection)
 
-Inside a terminal, **Shift+Page Up** and **Shift+Page Down** scroll through its history. When the shell exits, focus returns to the sidebar. Select an exited session and press **Enter** to review its last screen.
+Inside a terminal, **Shift+Page Up** and **Shift+Page Down** scroll through its history. When the shell exits, focus returns to the sidebar and the last screen stays visible.
 
 Press **X** in the sidebar to clear all exited sessions. You can clear an individual exited session with `yd close NAME`. When an earlier background server still owns running shells, cleanup hides exited sessions from the sidebar and `ls`. Their output is available through `yd peek NAME` until the server stops.
 

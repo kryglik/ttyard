@@ -12,6 +12,17 @@ use ratatui::{
 };
 use std::num::NonZeroU16;
 
+const BACKGROUND: Color = Color::Rgb(24, 26, 30);
+const TEXT: Color = Color::Rgb(240, 240, 240);
+const SECONDARY: Color = Color::Rgb(192, 192, 192);
+const DIVIDER: Color = Color::Rgb(104, 109, 117);
+const SELECTED: Color = Color::Rgb(52, 62, 76);
+const ATTACHED: Color = Color::Rgb(36, 44, 55);
+const ACCENT: Color = Color::Rgb(133, 221, 236);
+const WAITING: Color = Color::Rgb(255, 216, 136);
+const DONE: Color = Color::Rgb(155, 226, 177);
+const ERROR: Color = Color::Rgb(255, 155, 155);
+
 pub(super) struct Layout {
     pub sidebar: Rect,
     pub pane: Rect,
@@ -90,13 +101,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
     };
     draw_sidebar(frame, &layout, dashboard);
     if let Some(pane) = &dashboard.pane {
-        draw_screen(frame, layout.pane, pane.screen.screen());
+        draw_screen(frame, layout.pane, pane.screen.screen(), true);
+    } else if let Some(preview) = &dashboard.preview {
+        draw_screen(frame, layout.pane, preview.screen.screen(), false);
     } else {
-        let prompt = match dashboard.notice.as_deref() {
-            Some(notice) => Paragraph::new(notice.replace(char::is_control, " "))
-                .style(Style::new().fg(Color::Yellow)),
-            None if dashboard.sessions.is_empty() => Paragraph::new("Press N to start a shell."),
-            None => Paragraph::new("Click a session or select it and press Enter."),
+        let prompt = if dashboard.sessions.is_empty() {
+            Paragraph::new("Press N to start a shell.")
+        } else {
+            Paragraph::new("Click a session or press Enter to open it.")
         };
         frame.render_widget(
             prompt.wrap(Wrap { trim: true }),
@@ -107,26 +119,30 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
     let keys = match (dashboard.pane.is_some(), direct_attach, layout.footer.width >= 64) {
         (true, true, true) => " Ctrl+G Detach    Shift+Page Up/Down Scroll",
         (true, true, false) => " Ctrl+G Detach",
-        (true, false, true) => " Ctrl+G Sessions    Shift+Page Up/Down Scroll",
-        (true, false, false) => " Ctrl+G Sessions",
-        (false, _, true) => " ↑/↓ Select  Enter Open  N Shell  C Claude  X Clear exited  Q Quit",
-        (false, _, false) => " N Shell  C AI  X Clean  Q Quit",
+        (true, false, true) => " Ctrl+G Sidebar    Shift+Page Up/Down Scroll",
+        (true, false, false) => " Ctrl+G Sidebar",
+        (false, _, true) => " ↑/↓ Preview  Enter Open  N Shell  C Claude  X Clean  Q Quit",
+        (false, _, false) => " ↑↓ Preview  ↵ Open  N New  Q Quit",
     };
-    let footer = if let Some(notice) = dashboard.notice.as_deref().filter(|_| dashboard.pane.is_some()) {
-        Paragraph::new(notice.replace(char::is_control, " ")).style(Style::new().fg(Color::Yellow))
+    let footer_style = Style::new().bg(BACKGROUND);
+    let footer = if let Some(notice) = dashboard.notice.as_deref() {
+        Paragraph::new(notice.replace(char::is_control, " ")).style(footer_style.fg(WAITING))
     } else {
-        Paragraph::new(keys).style(Style::new().fg(Color::Cyan))
+        Paragraph::new(keys).style(footer_style.fg(TEXT))
     };
     frame.render_widget(footer, layout.footer);
 }
 
 fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboard) {
     let area = layout.sidebar;
-    let border = Block::new().borders(Borders::RIGHT).border_style(Style::new().fg(Color::DarkGray));
+    let border = Block::new()
+        .style(Style::new().bg(BACKGROUND))
+        .borders(Borders::RIGHT)
+        .border_style(Style::new().fg(DIVIDER));
     let inner = border.inner(area);
     frame.render_widget(border, area);
     frame.render_widget(
-        Paragraph::new(" TTYard").style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Paragraph::new(" TTYard").style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     let active = dashboard.pane.as_ref().map(|pane| pane.name.as_str());
@@ -134,10 +150,10 @@ fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboar
     let list = List::new(entries)
         .highlight_symbol("› ")
         .highlight_spacing(HighlightSpacing::Always)
-        .highlight_style(Style::new().bg(Color::Indexed(24)).add_modifier(Modifier::BOLD));
+        .highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD));
     if dashboard.sessions.is_empty() {
         frame.render_widget(
-            Paragraph::new(" No sessions").style(Style::new().fg(Color::DarkGray)),
+            Paragraph::new(" No sessions").style(Style::new().fg(SECONDARY)),
             Rect::new(inner.x, inner.y + 2, inner.width, 1),
         );
     } else {
@@ -147,7 +163,7 @@ fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboar
         }
         *state.offset_mut() = state.offset().min(layout.scroll_limit(&dashboard.sessions));
         frame.render_stateful_widget(
-            list.style(Style::new().fg(Color::Gray)),
+            list.style(Style::new().fg(SECONDARY)),
             layout.session_rows(),
             &mut state,
         );
@@ -169,42 +185,44 @@ fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
         _ => status,
     };
     let color = match status {
-        "Working" | "Output" => Color::Cyan,
-        "Waiting for you" => Color::Yellow,
-        "Done" => Color::Green,
-        "Error" => Color::Red,
-        _ => Color::Gray,
+        "Working" | "Output" => ACCENT,
+        "Waiting for you" => WAITING,
+        "Done" => DONE,
+        "Error" => ERROR,
+        _ => SECONDARY,
     };
     let status = Span::styled(label, Style::new().fg(color));
-    let separator = Span::styled(" · ", Style::new().fg(Color::DarkGray));
+    let separator = Span::styled(" · ", Style::new().fg(SECONDARY));
     let details = match session.agent.as_deref() {
         Some(CLAUDE_CODE) if matches!(label, "DONE" | "IDLE") => {
             vec![status, separator, Span::raw("Claude")]
         }
         Some(CLAUDE_CODE) if !session.exited => vec![Span::raw("Claude"), separator, status],
-        Some(agent) => vec![status, separator, Span::styled(agent, Style::new().fg(Color::Gray))],
+        Some(agent) => vec![status, separator, Span::raw(agent)],
         None => vec![status],
     };
     let title = session.directory_name.as_deref().unwrap_or(&session.name);
     let mut lines = Vec::with_capacity(usize::from(session_height(session)));
-    lines.push(Line::styled(title, Style::new().fg(Color::White)));
+    lines.push(Line::styled(title, Style::new().fg(TEXT)));
     if let Some(branch) = &session.git_branch {
-        lines.push(Line::styled(branch, Style::new().fg(Color::Blue)));
+        lines.push(Line::styled(branch, Style::new().fg(SECONDARY)));
     }
     lines.push(Line::from(details));
     let item = ListItem::new(lines);
     if active {
-        item.style(Style::new().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD))
+        item.style(Style::new().bg(ATTACHED).add_modifier(Modifier::BOLD))
     } else {
         item
     }
 }
 
-fn draw_screen(frame: &mut Frame<'_>, area: Rect, screen: &vt100::Screen) {
+fn draw_screen(frame: &mut Frame<'_>, area: Rect, screen: &vt100::Screen, show_cursor: bool) {
     let (rows, cols) = screen.size();
-    for row in 0..rows.get().min(area.height) {
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    let top = if show_cursor { 0 } else { cursor_row.saturating_sub(area.height.saturating_sub(1)) };
+    for row in 0..rows.get().saturating_sub(top).min(area.height) {
         for col in 0..cols.get().min(area.width) {
-            if let Some(cell) = screen.cell(row, col) {
+            if let Some(cell) = screen.cell(top + row, col) {
                 if cell.is_wide_continuation() {
                     continue;
                 }
@@ -217,11 +235,8 @@ fn draw_screen(frame: &mut Frame<'_>, area: Rect, screen: &vt100::Screen) {
             }
         }
     }
-    if !screen.hide_cursor() {
-        let (row, col) = screen.cursor_position();
-        if row < area.height {
-            frame.set_cursor_position((area.x + col.min(area.width - 1), area.y + row));
-        }
+    if show_cursor && !screen.hide_cursor() && cursor_row < area.height {
+        frame.set_cursor_position((area.x + cursor_col.min(area.width - 1), area.y + cursor_row));
     }
 }
 
@@ -258,12 +273,25 @@ mod tests {
         screen.process(b"old\x1b[2J\x1b[H\x1b[31mhello");
         terminal.draw(|frame| {
             frame.render_widget(Paragraph::new("TTYard"), Rect::new(0, 0, 12, 1));
-            draw_screen(frame, Rect::new(13, 0, 27, 9), screen.screen());
+            draw_screen(frame, Rect::new(13, 0, 27, 9), screen.screen(), true);
         }).unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 0)].symbol(), "T");
         assert_eq!(buffer[(13, 0)].symbol(), "h");
         assert_eq!(buffer[(13, 0)].fg, Color::Indexed(1));
+    }
+
+    #[test]
+    fn preview_shows_recent_output_in_a_shorter_pane() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        let mut screen = vt100::Parser::default();
+        screen.process(b"earlier\x1b[20;1H\x1b[32mrecent");
+        terminal.draw(|frame| {
+            draw_screen(frame, frame.area(), screen.screen(), false);
+        }).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 4)].symbol(), "r");
+        assert_eq!(buffer[(0, 4)].fg, Color::Indexed(2));
     }
 
     #[test]
@@ -288,7 +316,8 @@ mod tests {
         assert_eq!(row(0).trim_end(), "project");
         assert_eq!(row(1).trim_end(), "feature/sidebar");
         assert_eq!(row(2).trim_end(), "Claude · Waiting");
-        assert_eq!(buffer[(9, 2)].fg, Color::Yellow);
+        assert_eq!(buffer[(0, 1)].fg, SECONDARY);
+        assert_eq!(buffer[(9, 2)].fg, WAITING);
     }
 
     #[test]

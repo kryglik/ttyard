@@ -89,7 +89,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Claude { name, cwd, args } => println!("{}", launch(name, None, args, true, cwd)?),
         Command::Attach { name } => ui::attach(&name)?,
         Command::Ls => print_sessions(&sessions(None)?),
-        Command::Peek { name } => match required_request(Request::Peek { name })? {
+        Command::Peek { name } => match required_request(Request::Peek { name, formatted: false })? {
             Reply::Screen(screen) => println!("{screen}"),
             _ => bail!("unexpected response from the session server"),
         },

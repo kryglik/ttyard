@@ -4,7 +4,7 @@ mod view;
 use crate::{
     clean_exited,
     launch,
-    protocol::{self, Connection, Frame, Input, Reply, Request, SessionInfo, Size},
+    protocol::{self, Connection, Frame, Input, Reply, Request, ScreenSnapshot, SessionInfo, Size},
     sessions,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -70,6 +70,8 @@ fn run(initial_session: Option<&str>) -> Result<()> {
     let direct_attach = initial_session.is_some();
     if let Some(name) = initial_session {
         dashboard.open(name, area)?;
+    } else {
+        dashboard.refresh_preview(view::pane_size(area), true);
     }
     let mut refresh = Instant::now() + REFRESH;
     let mut poll_pane_at = Instant::now();
@@ -89,17 +91,19 @@ fn run(initial_session: Option<&str>) -> Result<()> {
 
         let mut input = Input::default();
         let mut paste = None;
+        let mut refresh_preview = false;
         if event::poll(wait)? {
             match event::read()? {
                 Event::Resize(_, _) => {
                     let size = terminal.size()?;
                     area = Rect::new(0, 0, size.width, size.height);
+                    refresh_preview = true;
                     redraw = true;
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if let Some(pane) = &dashboard.pane {
                         if key.code == KeyCode::Char('g') && key.modifiers == KeyModifiers::CONTROL {
-                            dashboard.detach()?;
+                            dashboard.detach(!direct_attach)?;
                             if direct_attach {
                                 return Ok(());
                             }
@@ -123,12 +127,13 @@ fn run(initial_session: Option<&str>) -> Result<()> {
         if Instant::now() >= refresh {
             redraw |= dashboard.refresh()?;
             if dashboard.pane_exited() {
-                dashboard.detach()?;
+                dashboard.detach(!direct_attach)?;
                 if direct_attach {
                     return Ok(());
                 }
                 redraw = true;
             }
+            refresh_preview = true;
             refresh = Instant::now() + REFRESH;
         }
 
@@ -148,11 +153,13 @@ fn run(initial_session: Option<&str>) -> Result<()> {
                 Ok(changed) => redraw |= changed,
                 Err(err) if direct_attach => return Err(err),
                 Err(err) => {
-                    dashboard.pane = None;
+                    dashboard.preview = dashboard.pane.take().map(Preview::from_pane);
                     dashboard.notice = Some(format!("{err:#}"));
                     redraw = true;
                 }
             }
+        } else {
+            redraw |= dashboard.refresh_preview(view::pane_size(area), refresh_preview);
         }
     }
 }
@@ -161,6 +168,7 @@ struct Dashboard {
     sessions: Vec<SessionInfo>,
     selection: ListState,
     pane: Option<Pane>,
+    preview: Option<Preview>,
     notice: Option<String>,
 }
 
@@ -170,6 +178,7 @@ impl Dashboard {
             sessions: Vec::new(),
             selection: ListState::default(),
             pane: None,
+            preview: None,
             notice: None,
         };
         dashboard.refresh()?;
@@ -191,6 +200,32 @@ impl Dashboard {
         Ok(true)
     }
 
+    fn refresh_preview(&mut self, size: Size, poll: bool) -> bool {
+        let Some(session) = self.selection.selected().and_then(|index| self.sessions.get(index)) else {
+            return self.preview.take().is_some();
+        };
+        let name = &session.name;
+        let current = self.preview.as_ref().filter(|preview| preview.name == *name);
+        if current.is_some() && !poll {
+            return false;
+        }
+        let request = Request::Peek { name: name.clone(), formatted: true };
+        let snapshot = match protocol::request(request, false) {
+            Ok(Some(Reply::Snapshot(snapshot))) => snapshot,
+            Ok(Some(Reply::Screen(contents))) => ScreenSnapshot {
+                size,
+                contents: contents.replace('\n', "\r\n"),
+            },
+            _ if current.is_some() => return false,
+            _ => return self.preview.take().is_some(),
+        };
+        if current.is_some_and(|preview| preview.snapshot == snapshot) {
+            return false;
+        }
+        self.preview = Some(Preview::new(name.clone(), snapshot));
+        true
+    }
+
     fn open(&mut self, name: &str, area: Rect) -> Result<()> {
         if self.pane.as_ref().is_some_and(|pane| pane.name == name) {
             return Ok(());
@@ -199,8 +234,9 @@ impl Dashboard {
             .with_context(|| format!("no session named {name}"))?;
         let session = &self.sessions[index];
         let next = Pane::open(session, view::pane_size(area))?;
-        self.detach()?;
+        self.detach(false)?;
         self.pane = Some(next);
+        self.preview = None;
         self.selection.select(Some(index));
         let first = view::Layout::new(area).map_or(index, |layout| layout.scroll_limit(&self.sessions[..=index]));
         let offset = self.selection.offset().clamp(first, index);
@@ -209,10 +245,13 @@ impl Dashboard {
         Ok(())
     }
 
-    fn detach(&mut self) -> Result<()> {
+    fn detach(&mut self, keep_preview: bool) -> Result<()> {
         if let Some(mut pane) = self.pane.take() {
             pane.connection.send(&Input { detach: true, ..Input::default() })?;
             pane.connection.reply()?;
+            if keep_preview {
+                self.preview = Some(Preview::from_pane(pane));
+            }
         }
         Ok(())
     }
@@ -320,6 +359,28 @@ impl Dashboard {
         if !self.sessions.is_empty() {
             self.selection.select(Some(index));
             self.notice = None;
+        }
+    }
+}
+
+struct Preview {
+    name: String,
+    snapshot: ScreenSnapshot,
+    screen: vt100::Parser,
+}
+
+impl Preview {
+    fn new(name: String, snapshot: ScreenSnapshot) -> Self {
+        let mut screen = vt100::Parser::new(snapshot.size.rows, snapshot.size.cols, 0);
+        screen.process(snapshot.contents.as_bytes());
+        Self { name, snapshot, screen }
+    }
+
+    fn from_pane(pane: Pane) -> Self {
+        Self {
+            name: pane.name,
+            snapshot: ScreenSnapshot::from_screen(pane.screen.screen()),
+            screen: pane.screen,
         }
     }
 }

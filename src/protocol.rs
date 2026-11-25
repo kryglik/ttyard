@@ -32,7 +32,11 @@ struct Challenge {
 pub enum Request {
     Create(Launch),
     List,
-    Peek { name: String },
+    Peek {
+        name: String,
+        #[serde(default)]
+        formatted: bool,
+    },
     Attach { name: String },
     Close { name: String },
     Clean,
@@ -130,8 +134,25 @@ pub enum Reply {
     Created(String),
     Sessions(Vec<SessionInfo>),
     Screen(String),
+    Snapshot(ScreenSnapshot),
     Frame(Frame),
     Error(String),
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSnapshot {
+    pub size: Size,
+    pub contents: String,
+}
+
+impl ScreenSnapshot {
+    pub fn from_screen(screen: &vt100::Screen) -> Self {
+        let (rows, cols) = screen.size();
+        Self {
+            size: Size { rows, cols },
+            contents: screen.contents_formatted(),
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
