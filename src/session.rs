@@ -464,7 +464,7 @@ fn prepare_command(launch: Launch, name: &str, id: &str) -> Result<(CommandBuild
     command.env("SHELLKEEP_SESSION", name);
     command.env("SHELLKEEP_SESSION_ID", id);
     command.env("SHELLKEEP_STATE_DIR", protocol::state_dir()?);
-    command.env("SHELLKEEP_EXE", std::env::current_exe()?);
+    command.env("SHELLKEEP_EXE", protocol::current_executable()?);
     #[cfg(windows)]
     prepare_windows_command(&mut command, &launch.cwd);
     Ok((command, pinned_agent))

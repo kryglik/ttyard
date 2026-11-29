@@ -5,14 +5,31 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::{
+    io::{Read, Write},
+    sync::{Arc, Mutex},
+};
 
 struct TestServer {
     state: tempfile::TempDir,
+    exe: PathBuf,
 }
 
 impl TestServer {
+    fn new() -> Self {
+        Self::with_executable(PathBuf::from(env!("CARGO_BIN_EXE_yd")))
+    }
+
+    fn with_executable(exe: PathBuf) -> Self {
+        Self {
+            state: tempfile::Builder::new().prefix("ttyard-").tempdir().unwrap(),
+            exe,
+        }
+    }
+
     fn command(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_yd"))
+        Command::new(&self.exe)
             .args(args)
             .env("SHELLKEEP_STATE_DIR", self.state.path())
             .env("SHELLKEEP_TEST_CONTINUE", self.signal_path())
@@ -50,18 +67,71 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        let _ = self.command(&["close", "shell"]);
-        let _ = self.command(&["close", "agent"]);
-        let _ = self.command(&["close", "finished"]);
+        let listing = String::from_utf8_lossy(&self.command(&["ls"]).stdout).into_owned();
+        for name in listing.lines().skip(1).filter_map(|line| line.split_whitespace().next()) {
+            let _ = self.command(&["close", name]);
+        }
         let _ = self.command(&["stop"]);
+    }
+}
+
+/// A client running in its own terminal, like a dashboard or `yd attach`.
+#[cfg(unix)]
+struct Window {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    input: Box<dyn Write + Send>,
+    output: Arc<Mutex<Vec<u8>>>,
+    _terminal: Box<dyn portable_pty::MasterPty + Send>,
+}
+
+#[cfg(unix)]
+impl Window {
+    fn open(server: &TestServer, args: &[&str]) -> Self {
+        let size = portable_pty::PtySize { rows: 24, cols: 100, pixel_width: 0, pixel_height: 0 };
+        let pair = portable_pty::native_pty_system().openpty(size).unwrap();
+        let mut command = portable_pty::CommandBuilder::new(&server.exe);
+        command.args(args);
+        command.env("SHELLKEEP_STATE_DIR", server.state.path());
+        let child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(read @ 1..) = reader.read(&mut buffer) {
+                sink.lock().unwrap().extend_from_slice(&buffer[..read]);
+            }
+        });
+        let input = pair.master.take_writer().unwrap();
+        Self { child, input, output, _terminal: pair.master }
+    }
+
+    fn press(&mut self, keys: &[u8]) {
+        self.input.write_all(keys).unwrap();
+        self.input.flush().unwrap();
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 #[test]
 fn detached_shells_keep_output_and_agent_state() {
-    let server = TestServer {
-        state: tempfile::Builder::new().prefix("ttyard-").tempdir().unwrap(),
-    };
+    let server = TestServer::new();
     #[cfg(windows)]
     let shell = ["cmd.exe", "/d", "/q", "/k", "echo FIRST_SHELL"];
     #[cfg(unix)]
@@ -125,4 +195,33 @@ fn detached_shells_keep_output_and_agent_state() {
     server.run(&["stop"]);
     assert!(!server.state.path().join("endpoint.json").exists());
     assert!(server.run(&["ls"]).contains("No sessions"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn clients_keep_working_after_the_binary_is_upgraded() {
+    let bin = tempfile::Builder::new().prefix("ttyard-bin-").tempdir().unwrap();
+    let exe = bin.path().join("yd");
+    fs::copy(env!("CARGO_BIN_EXE_yd"), &exe).unwrap();
+    let server = TestServer::with_executable(exe.clone());
+    server.run(&["new", "before", "--", "/bin/sh", "-c", "sleep 30"]);
+    let mut dashboard = Window::open(&server, &[]);
+
+    // Installing a new build renames a new file over the one the server runs from.
+    let next = bin.path().join("yd.next");
+    fs::copy(env!("CARGO_BIN_EXE_yd"), &next).unwrap();
+    fs::rename(&next, &exe).unwrap();
+
+    let report = "\"$SHELLKEEP_EXE\" report working; sleep 30";
+    server.run(&["new", "after", "--", "/bin/sh", "-c", report]);
+    let listing = server.wait_for(&["ls"], "Working");
+    assert!(listing.lines().any(|line| line.starts_with("after") && line.contains("Working")));
+
+    // A dashboard that was open during the upgrade can start the next server.
+    server.run(&["close", "before"]);
+    server.run(&["close", "after"]);
+    server.run(&["stop"]);
+    dashboard.press(b"n");
+    server.wait_for(&["ls"], "shell-1");
+    assert!(dashboard.is_open(), "{}", dashboard.output());
 }

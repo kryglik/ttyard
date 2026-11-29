@@ -380,10 +380,24 @@ fn connect(dir: &Path) -> Result<Option<Connection>> {
     }
 }
 
+/// The path of this program, for starting the server, hooks, and `yd report`.
+pub fn current_executable() -> Result<PathBuf> {
+    let exe = env::current_exe()?;
+    // An upgrade replaces the file while the server and dashboards keep running, and Linux
+    // then adds this suffix to the old path. The new file at that path speaks the same protocol.
+    #[cfg(target_os = "linux")]
+    if let Some(path) = exe.to_str().and_then(|path| path.strip_suffix(" (deleted)"))
+        && Path::new(path).is_file()
+    {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(exe)
+}
+
 fn start_server(dir: &Path) -> Result<Connection> {
     create_state_dir(dir).context("create session state directory")?;
     let log = private_file().append(true).open(dir.join("server.log"))?;
-    let mut command = Command::new(env::current_exe()?);
+    let mut command = Command::new(current_executable()?);
     command
         .arg("__serve")
         .env("SHELLKEEP_STATE_DIR", dir)
