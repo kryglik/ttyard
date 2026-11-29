@@ -26,19 +26,15 @@ mod platform {
                 Err(err) => return Err(err),
             }
             let socket = UnixListener::bind(&path)?;
-            socket.set_nonblocking(true)?;
             Ok((Self { socket, path: path.clone() }, path))
         }
 
+        /// Blocks until a client connects. The server connects to itself to stop waiting.
         pub fn accept(&mut self) -> io::Result<Option<Stream>> {
-            match self.socket.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    Ok(Some(stream))
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
-                Err(err) => Err(err),
-            }
+            let (stream, _) = self.socket.accept()?;
+            // Some platforms copy the listener's flags to the accepted socket.
+            stream.set_nonblocking(false)?;
+            Ok(Some(stream))
         }
     }
 

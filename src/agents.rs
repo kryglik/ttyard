@@ -1,6 +1,10 @@
 use anyhow::{Result, ensure};
 use serde_json::{Map, json};
-use std::{collections::HashMap, ffi::OsStr, path::Path};
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const CLAUDE_CODE: &str = "Claude Code";
@@ -81,6 +85,7 @@ pub fn claude_command(mut args: Vec<String>) -> Result<Vec<String>> {
 #[derive(Default)]
 pub struct AgentProcesses {
     system: Option<System>,
+    cwds: HashMap<u32, PathBuf>,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -92,33 +97,62 @@ pub struct DetectedAgent {
 
 impl AgentProcesses {
     pub fn detect(&mut self, roots: &[u32]) -> HashMap<u32, DetectedAgent> {
+        self.cwds.clear();
         if roots.is_empty() {
             return HashMap::new();
         }
+        #[cfg(target_os = "linux")]
+        if procfs::available() {
+            let mut agents = HashMap::new();
+            for &root in roots {
+                if let Some(cwd) = procfs::cwd(root) {
+                    self.cwds.insert(root, cwd);
+                }
+                if let Some(agent) = procfs::find_agent(root) {
+                    agents.insert(root, agent);
+                }
+            }
+            return agents;
+        }
+        self.detect_with_sysinfo(roots)
+    }
+
+    pub fn cwd(&self, pid: u32) -> Option<&Path> {
+        self.cwds.get(&pid).map(PathBuf::as_path)
+    }
+
+    fn detect_with_sysinfo(&mut self, roots: &[u32]) -> HashMap<u32, DetectedAgent> {
         if self.system.is_none() {
             self.system = System::new().ok();
         }
         let Some(system) = self.system.as_mut() else {
             return HashMap::new();
         };
+        // Threads would be listed as processes, which multiplies the work on every scan.
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing(),
+            ProcessRefreshKind::nothing().without_tasks(),
         );
         let root_pids: Vec<_> = roots.iter().copied().map(Pid::from_u32).collect();
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&root_pids),
             false,
-            ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
+            ProcessRefreshKind::nothing().without_tasks().with_cwd(UpdateKind::Always),
         );
+        for pid in &root_pids {
+            if let Some(cwd) = system.process(*pid).and_then(Process::cwd) {
+                self.cwds.insert(pid.as_u32(), cwd.to_path_buf());
+            }
+        }
 
         let mut descendants = HashMap::<Pid, Vec<Pid>>::new();
         for (pid, process) in system.processes() {
-            if let Some(parent) = process.parent().and_then(|pid| system.process(pid)) {
-                if parent.start_time() <= process.start_time() && parent.pid() != *pid {
-                    descendants.entry(parent.pid()).or_default().push(*pid);
-                }
+            if let Some(parent) = process.parent().and_then(|pid| system.process(pid))
+                && parent.start_time() <= process.start_time()
+                && parent.pid() != *pid
+            {
+                descendants.entry(parent.pid()).or_default().push(*pid);
             }
         }
 
@@ -141,9 +175,9 @@ impl AgentProcesses {
             .flat_map(|(_, pids)| pids)
             .copied()
             .filter(|pid| {
-                system.process(*pid).is_some_and(|process| {
-                    is_wrapper(process) || is_version_name(&process.name().to_string_lossy().to_ascii_lowercase())
-                })
+                system
+                    .process(*pid)
+                    .is_some_and(|process| is_candidate(&process.name().to_string_lossy()))
             })
             .collect();
         if !candidates.is_empty() {
@@ -151,6 +185,7 @@ impl AgentProcesses {
                 ProcessesToUpdate::Some(&candidates),
                 false,
                 ProcessRefreshKind::nothing()
+                    .without_tasks()
                     .with_cmd(UpdateKind::OnlyIfNotSet)
                     .with_exe(UpdateKind::OnlyIfNotSet),
             );
@@ -163,7 +198,7 @@ impl AgentProcesses {
                     .filter_map(|pid| system.process(pid))
                     .find_map(|process| {
                         let agent = DetectedAgent {
-                            name: process_agent(process)?,
+                            name: process_agent(&process.name().to_string_lossy(), process.exe(), process.cmd())?,
                             pid: process.pid().as_u32(),
                             start_time: process.start_time(),
                         };
@@ -172,30 +207,115 @@ impl AgentProcesses {
             })
             .collect()
     }
+}
 
-    pub fn cwd(&self, pid: u32) -> Option<&Path> {
-        self.system.as_ref()?.process(Pid::from_u32(pid))?.cwd()
+/// Reads only the session process trees from /proc instead of every process on the machine.
+#[cfg(target_os = "linux")]
+mod procfs {
+    use super::{DetectedAgent, is_candidate, process_agent};
+    use std::{
+        collections::VecDeque,
+        ffi::OsString,
+        fs,
+        os::unix::ffi::OsStringExt,
+        path::PathBuf,
+        sync::OnceLock,
+    };
+
+    // Agents run close to the shell. The limit keeps a large build tree cheap to search.
+    const MAX_VISITED: usize = 512;
+
+    pub fn available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| fs::metadata("/proc/thread-self/children").is_ok())
+    }
+
+    pub fn cwd(pid: u32) -> Option<PathBuf> {
+        fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+
+    /// Searches breadth first so the agent closest to the shell wins.
+    pub fn find_agent(root: u32) -> Option<DetectedAgent> {
+        let mut queue = VecDeque::from([root]);
+        let mut visited = 0;
+        while let Some(pid) = queue.pop_front() {
+            visited += 1;
+            if visited > MAX_VISITED {
+                break;
+            }
+            let Some((name, start_time)) = stat(pid) else {
+                continue;
+            };
+            let (exe, cmd) = if is_candidate(&name) {
+                (fs::read_link(format!("/proc/{pid}/exe")).ok(), cmdline(pid))
+            } else {
+                (None, Vec::new())
+            };
+            if let Some(name) = process_agent(&name, exe.as_deref(), &cmd) {
+                return Some(DetectedAgent { name, pid, start_time });
+            }
+            queue.extend(children(pid));
+        }
+        None
+    }
+
+    fn stat(pid: u32) -> Option<(String, u64)> {
+        let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat);
+        // The name is in parentheses and can itself contain spaces or parentheses.
+        let (head, rest) = stat.rsplit_once(')')?;
+        let name = head.split_once('(')?.1.to_string();
+        // The fields after the name start with field 3. The start time is field 22.
+        let start_time = rest.split_whitespace().nth(19)?.parse().ok()?;
+        Some((name, start_time))
+    }
+
+    fn cmdline(pid: u32) -> Vec<OsString> {
+        let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return Vec::new();
+        };
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        bytes.split(|byte| *byte == 0).map(|arg| OsString::from_vec(arg.to_vec())).collect()
+    }
+
+    fn children(pid: u32) -> Vec<u32> {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return Vec::new();
+        };
+        // Any thread can start a child, so each thread keeps its own list.
+        tasks
+            .flatten()
+            .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+            .flat_map(|list| list.split_whitespace().filter_map(|pid| pid.parse().ok()).collect::<Vec<_>>())
+            .collect()
     }
 }
 
-fn is_wrapper(process: &Process) -> bool {
-    let name = process.name().to_string_lossy().to_ascii_lowercase();
+fn is_wrapper(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     let stem = name.strip_suffix(".exe").unwrap_or(&name);
     matches!(stem, "node" | "nodejs" | "bun" | "python" | "python3")
 }
 
-fn process_agent(process: &Process) -> Option<&'static str> {
-    process.name().to_str().and_then(agent_name)
-        .or_else(|| process.exe().and_then(|path| path.to_str()).and_then(agent_name))
+/// Only these processes need their command line and executable path to identify an agent.
+fn is_candidate(name: &str) -> bool {
+    is_wrapper(name) || is_version_name(&name.to_ascii_lowercase())
+}
+
+fn process_agent(name: &str, exe: Option<&Path>, cmd: &[OsString]) -> Option<&'static str> {
+    agent_name(name)
+        .or_else(|| exe.and_then(Path::to_str).and_then(agent_name))
         .or_else(|| {
-            if !is_wrapper(process) {
-                return process.cmd().first()?.to_str().and_then(agent_name);
+            if !is_wrapper(name) {
+                return cmd.first()?.to_str().and_then(agent_name);
             }
-            let args = process.cmd();
-            if args.get(1).and_then(|arg| arg.to_str()) == Some("-m") {
-                return args.get(2)?.to_str().and_then(agent_name);
+            if cmd.get(1).and_then(|arg| arg.to_str()) == Some("-m") {
+                return cmd.get(2)?.to_str().and_then(agent_name);
             }
-            let script = args.iter().skip(1).find(|arg| !arg.to_string_lossy().starts_with('-'))?;
+            let script = cmd.iter().skip(1).find(|arg| !arg.to_string_lossy().starts_with('-'))?;
             script_agent(script)
         })
 }
@@ -232,5 +352,53 @@ mod tests {
         );
         assert_eq!(agent_name("/tools/other/versions/2.1.330"), None);
         assert_eq!(agent_name("/tools/claude/versions/helper"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_an_agent_below_the_session_shell() {
+        use super::AgentProcesses;
+        use std::{
+            fs,
+            os::unix::{fs::PermissionsExt, process::CommandExt},
+            process::Command,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("claude");
+        // A script keeps its own name as the process name while it runs.
+        fs::write(&agent, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        // The shell stays the parent because it runs another command after the agent.
+        let mut shell = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("'{}' 30; true", agent.display()))
+            .current_dir(dir.path())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let root = shell.id();
+        let mut processes = AgentProcesses::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let found = loop {
+            if let Some(found) = processes.detect(&[root]).remove(&root) {
+                break Some(found);
+            }
+            if Instant::now() > deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let cwd = processes.cwd(root).map(|path| path.to_path_buf());
+        // The shell leads its own process group, so this also ends the agent and its sleep.
+        unsafe { libc::kill(-(root as i32), libc::SIGKILL) };
+        let _ = shell.wait();
+
+        let found = found.expect("the agent below the shell was not detected");
+        assert_eq!(found.name, "Claude Code");
+        assert_ne!(found.pid, root);
+        assert_eq!(cwd.as_deref(), Some(dir.path().canonicalize().unwrap().as_path()));
     }
 }

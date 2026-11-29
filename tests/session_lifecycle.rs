@@ -119,4 +119,10 @@ fn detached_shells_keep_output_and_agent_state() {
 
     server.run(&["close", "agent"]);
     assert!(!server.run(&["ls"]).contains("Test Agent"));
+
+    // The server waits for clients without polling, so stopping must wake it.
+    server.run(&["close", "shell"]);
+    server.run(&["stop"]);
+    assert!(!server.state.path().join("endpoint.json").exists());
+    assert!(server.run(&["ls"]).contains("No sessions"));
 }

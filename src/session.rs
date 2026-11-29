@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Claude writes output in many small chunks, so read its screen at most this often while it writes.
+/// The process watcher reads the screen again on its next pass.
+const SCREEN_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+
 pub struct Session {
     pub name: String,
     pub id: String,
@@ -42,6 +46,7 @@ struct Terminal {
     detected_agent: Option<agents::DetectedAgent>,
     observed: Option<AgentState>,
     claude_activity: claude::Activity,
+    screen_checked: Option<Instant>,
     reported: Option<AgentState>,
     exit_code: Option<u32>,
     closed: bool,
@@ -83,6 +88,7 @@ impl Session {
             detected_agent: None,
             observed: None,
             claude_activity: claude::Activity::default(),
+            screen_checked: None,
             reported: None,
             exit_code: None,
             closed: false,
@@ -102,16 +108,19 @@ impl Session {
         let replies = Arc::downgrade(&input);
         thread::spawn(move || {
             let mut buffer = [0_u8; 8192];
-            while let Ok(count) = reader.read(&mut buffer) {
-                if count == 0 {
-                    break;
-                }
+            loop {
+                let count = match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => count,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
                 let response = {
                     let mut terminal = terminal_reader.lock().unwrap();
                     terminal.parser.process(&buffer[..count]);
                     terminal.revision += 1;
                     terminal.last_output = Some(Instant::now());
-                    terminal.update_claude_activity(false);
+                    terminal.update_claude_activity(false, true);
                     std::mem::take(&mut terminal.parser.callbacks_mut().response)
                 };
                 if let Some(input) = replies.upgrade().filter(|_| !response.is_empty()) {
@@ -191,6 +200,15 @@ impl Session {
         self.terminal.lock().unwrap().reported = Some(state);
     }
 
+    /// Hooks report the state of sessions started with `yd claude`.
+    pub fn reports_status(&self) -> bool {
+        self.terminal.lock().unwrap().reported.is_some()
+    }
+
+    pub fn last_output(&self) -> Option<Instant> {
+        self.terminal.lock().unwrap().last_output
+    }
+
     pub fn detect(&self, agent: Option<agents::DetectedAgent>, state: Option<AgentState>) {
         let mut terminal = self.terminal.lock().unwrap();
         let agent_changed = terminal.detected_agent != agent;
@@ -200,7 +218,7 @@ impl Session {
         }
         terminal.detected_agent = agent;
         terminal.observed = state;
-        terminal.update_claude_activity(status_changed);
+        terminal.update_claude_activity(status_changed, false);
     }
 
     pub fn refresh_location(&self, process_cwd: Option<&Path>) {
@@ -334,7 +352,7 @@ impl Session {
 }
 
 impl Terminal {
-    fn update_claude_activity(&mut self, status_changed: bool) {
+    fn update_claude_activity(&mut self, status_changed: bool, from_output: bool) {
         if self.reported.is_some()
             || !self.detected_agent.is_some_and(|agent| agent.name == agents::CLAUDE_CODE)
         {
@@ -342,6 +360,10 @@ impl Terminal {
         }
         let state = match self.observed {
             None | Some(AgentState::Idle) => {
+                if from_output && self.screen_checked.is_some_and(|at| at.elapsed() < SCREEN_CHECK_INTERVAL) {
+                    return;
+                }
+                self.screen_checked = Some(Instant::now());
                 let cue = claude::screen_state(self.parser.screen());
                 // A turn can start between queries, so an unchanged idle sample needs a screen cue.
                 if self.observed.is_some() && !status_changed && cue.is_none() {

@@ -1,16 +1,16 @@
 use crate::{
-    agents::AgentProcesses,
+    agents::{AgentProcesses, CLAUDE_CODE, DetectedAgent},
     claude::StatusMonitor,
-    ipc::{Listener, Stream},
+    ipc::{self, Listener, Stream},
     protocol::{self, Connection, Endpoint, Input, Launch, Reply, Request},
     session::{Session, View},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, TryLockError},
     io::{ErrorKind, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -19,10 +19,10 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default)]
 struct Server {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     stopping: AtomicBool,
+    address: PathBuf,
 }
 
 pub fn run() -> Result<()> {
@@ -48,7 +48,11 @@ pub fn run() -> Result<()> {
     file.write_all(&serde_json::to_vec(&endpoint)?)?;
     drop(file);
 
-    let server = Arc::new(Server::default());
+    let server = Arc::new(Server {
+        sessions: Mutex::default(),
+        stopping: AtomicBool::new(false),
+        address: endpoint.address.clone(),
+    });
     let monitor = Arc::clone(&server);
     let watcher = thread::spawn(move || monitor.watch_processes(&dir));
     let result = loop {
@@ -56,6 +60,7 @@ pub fn run() -> Result<()> {
             break Ok(());
         }
         match listener.accept() {
+            Ok(Some(_)) if server.stopping.load(Ordering::Acquire) => break Ok(()),
             Ok(Some(stream)) => {
                 let server = Arc::clone(&server);
                 let token = endpoint.token;
@@ -146,6 +151,8 @@ impl Server {
                 );
                 conn.send(&Reply::Ok)?;
                 self.stopping.store(true, Ordering::Release);
+                // The listener waits for the next client, so connect once to let it see the flag.
+                let _ = ipc::connect(&self.address);
                 Ok(())
             }
         }
@@ -194,7 +201,16 @@ impl Server {
                 .collect();
             let roots: Vec<_> = running.iter().map(|(_, pid)| *pid).collect();
             let agents = processes.detect(&roots);
-            claude.update(&agents, state_dir);
+            // Sessions started with `yd claude` report their state through hooks, so skip them.
+            let unhooked: Vec<_> = running
+                .iter()
+                .filter_map(|(session, pid)| Some((*session, *pid, *agents.get(pid)?)))
+                .filter(|(session, _, agent)| agent.name == CLAUDE_CODE && !session.reports_status())
+                .collect();
+            let queried: HashMap<u32, DetectedAgent> =
+                unhooked.iter().map(|(_, pid, agent)| (*pid, *agent)).collect();
+            let last_output = unhooked.iter().filter_map(|(session, _, _)| session.last_output()).max();
+            claude.update(&queried, last_output, state_dir);
             for (session, pid) in running {
                 let agent = agents.get(&pid).copied();
                 session.detect(

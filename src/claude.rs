@@ -65,13 +65,16 @@ impl Activity {
 pub struct StatusMonitor {
     query: Option<StatusQuery>,
     next_query: Option<Instant>,
+    last_query: Option<Instant>,
     states: HashMap<DetectedAgent, AgentState>,
 }
 
 impl StatusMonitor {
-    pub fn update(&mut self, agents: &HashMap<u32, DetectedAgent>, state_dir: &Path) {
+    /// `last_output` is the latest terminal output from any of these agents.
+    pub fn update(&mut self, agents: &HashMap<u32, DetectedAgent>, last_output: Option<Instant>, state_dir: &Path) {
         if !agents.values().any(|agent| agent.name == CLAUDE_CODE) {
             self.query = None;
+            self.last_query = None;
             self.states.clear();
             return;
         }
@@ -94,14 +97,24 @@ impl StatusMonitor {
             };
             self.states = states.unwrap_or_default();
             self.next_query = Some(Instant::now() + delay);
-        } else if self.next_query.is_none_or(|time| Instant::now() >= time) {
+        } else if self.next_query.is_none_or(|time| Instant::now() >= time)
+            && self.query_is_stale(last_output)
+        {
             self.query = StatusQuery::start(agents, state_dir).ok();
+            self.last_query = Some(Instant::now());
             self.next_query = Some(Instant::now() + QUERY_BACKOFF);
         }
     }
 
     pub fn state(&self, agent: DetectedAgent) -> Option<AgentState> {
         self.states.get(&agent).copied()
+    }
+
+    /// Each query starts a new Claude process, which uses about 0.15 s of CPU.
+    /// Claude redraws its terminal whenever its state changes, so a silent terminal keeps its last state.
+    fn query_is_stale(&self, last_output: Option<Instant>) -> bool {
+        self.last_query
+            .is_none_or(|query| last_output.is_some_and(|output| output > query))
     }
 }
 
@@ -278,6 +291,17 @@ mod tests {
         activity.observe(Some(AgentState::Working));
         activity.observe(Some(AgentState::Idle));
         assert_eq!(activity.state(), Some(AgentState::Done));
+    }
+
+    #[test]
+    fn asks_claude_again_only_after_new_output() {
+        let mut monitor = StatusMonitor::default();
+        assert!(monitor.query_is_stale(None));
+        let query = Instant::now();
+        monitor.last_query = Some(query);
+        assert!(!monitor.query_is_stale(None));
+        assert!(!monitor.query_is_stale(Some(query - Duration::from_millis(1))));
+        assert!(monitor.query_is_stale(Some(query + Duration::from_millis(1))));
     }
 
     #[test]

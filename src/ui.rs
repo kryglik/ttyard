@@ -26,6 +26,9 @@ use std::{
 
 const REFRESH: Duration = Duration::from_millis(500);
 const FRAME_INTERVAL: Duration = Duration::from_millis(28);
+/// An open pane that has been quiet for `ACTIVE_PERIOD` asks for new output less often.
+const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(125);
+const ACTIVE_PERIOD: Duration = Duration::from_secs(2);
 
 struct Terminal;
 
@@ -75,6 +78,7 @@ fn run(initial_session: Option<&str>) -> Result<()> {
     }
     let mut refresh = Instant::now() + REFRESH;
     let mut poll_pane_at = Instant::now();
+    let mut pane_active_at = Instant::now();
     let mut redraw = true;
 
     loop {
@@ -93,6 +97,7 @@ fn run(initial_session: Option<&str>) -> Result<()> {
         let mut paste = None;
         let mut refresh_preview = false;
         if event::poll(wait)? {
+            pane_active_at = Instant::now();
             match event::read()? {
                 Event::Resize(_, _) => {
                     let size = terminal.size()?;
@@ -148,9 +153,19 @@ fn run(initial_session: Option<&str>) -> Result<()> {
             {
                 continue;
             }
-            poll_pane_at = Instant::now() + FRAME_INTERVAL;
             match pane.update(size, input, paste) {
-                Ok(changed) => redraw |= changed,
+                Ok(changed) => {
+                    redraw |= changed;
+                    if changed {
+                        pane_active_at = Instant::now();
+                    }
+                    let interval = if pane_active_at.elapsed() < ACTIVE_PERIOD {
+                        FRAME_INTERVAL
+                    } else {
+                        IDLE_FRAME_INTERVAL
+                    };
+                    poll_pane_at = Instant::now() + interval;
+                }
                 Err(err) if direct_attach => return Err(err),
                 Err(err) => {
                     dashboard.preview = dashboard.pane.take().map(Preview::from_pane);
