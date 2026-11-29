@@ -8,7 +8,7 @@ use ratatui::{
     layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, HighlightSpacing, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, HighlightSpacing, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::num::NonZeroU16;
 
@@ -22,6 +22,7 @@ const ACCENT: Color = Color::Rgb(133, 221, 236);
 const WAITING: Color = Color::Rgb(255, 216, 136);
 const DONE: Color = Color::Rgb(155, 226, 177);
 const ERROR: Color = Color::Rgb(255, 155, 155);
+const SESSION_GAP: u16 = 1;
 
 pub(super) struct Layout {
     pub sidebar: Rect,
@@ -49,11 +50,12 @@ impl Layout {
     }
 
     fn sessions_that_fit<'a>(&self, sessions: impl Iterator<Item = &'a SessionInfo>) -> usize {
-        let capacity = self.session_rows().height;
+        let capacity = u32::from(self.session_rows().height);
         let mut used = 0;
         sessions.take_while(|session| {
-            used += session_height(session);
-            used <= capacity
+            let end = used + u32::from(session_height(session));
+            used = end + u32::from(SESSION_GAP);
+            end <= capacity
         }).count()
     }
 
@@ -70,15 +72,14 @@ impl Layout {
         if !rows.contains(position) {
             return None;
         }
-        let mut used = 0;
-        for (index, session) in sessions.iter().enumerate().skip(offset) {
-            used += session_height(session);
-            if used > rows.height {
-                break;
-            }
-            if position.y - rows.y < used {
+        let visible = self.visible_sessions(sessions, offset);
+        let mut row = position.y - rows.y;
+        for (index, session) in sessions.iter().enumerate().skip(offset).take(visible) {
+            let height = session_height(session);
+            if row < height {
                 return Some(index);
             }
+            row = row.checked_sub(height + SESSION_GAP)?;
         }
         None
     }
@@ -145,30 +146,38 @@ fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboar
         Paragraph::new(" TTYard").style(Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
-    let active = dashboard.pane.as_ref().map(|pane| pane.name.as_str());
-    let entries = dashboard.sessions.iter().map(|session| session_item(session, active == Some(session.name.as_str())));
-    let list = List::new(entries)
-        .highlight_symbol("› ")
-        .highlight_spacing(HighlightSpacing::Always)
-        .highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD));
-    if dashboard.sessions.is_empty() {
+    let sessions = &dashboard.sessions;
+    if sessions.is_empty() {
         frame.render_widget(
             Paragraph::new(" No sessions").style(Style::new().fg(SECONDARY)),
             Rect::new(inner.x, inner.y + 2, inner.width, 1),
         );
-    } else {
-        let mut state = dashboard.selection.clone();
-        if active.is_some() {
-            *state.selected_mut() = None;
-        }
-        *state.offset_mut() = state.offset().min(layout.scroll_limit(&dashboard.sessions));
-        frame.render_stateful_widget(
-            list.style(Style::new().fg(SECONDARY)),
-            layout.session_rows(),
-            &mut state,
-        );
-        *dashboard.selection.offset_mut() = state.offset();
+        return;
     }
+    let active = dashboard.pane.as_ref().map(|pane| pane.name.as_str());
+    let selected = dashboard.selection.selected().filter(|_| active.is_none());
+    let mut offset = dashboard.selection.offset().min(layout.scroll_limit(sessions));
+    if let Some(index) = selected {
+        let first = layout.scroll_limit(&sessions[..=index]);
+        offset = offset.clamp(first, index);
+    }
+    let visible = layout.visible_sessions(sessions, offset);
+    let mut entries = Vec::new();
+    for session in &sessions[offset..offset + visible] {
+        if !entries.is_empty() {
+            entries.push(ListItem::new(vec![Line::default(); usize::from(SESSION_GAP)]));
+        }
+        entries.push(session_item(session, active == Some(session.name.as_str())));
+    }
+    let list = List::new(entries)
+        .highlight_symbol("› ")
+        .highlight_spacing(HighlightSpacing::Always)
+        .highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD))
+        .style(Style::new().fg(SECONDARY));
+    // The rendered list alternates session entries and blank separators.
+    let mut state = ListState::default().with_selected(selected.map(|index| 2 * (index - offset)));
+    frame.render_stateful_widget(list, layout.session_rows(), &mut state);
+    *dashboard.selection.offset_mut() = offset;
 }
 
 fn session_height(session: &SessionInfo) -> u16 {
@@ -339,8 +348,34 @@ mod tests {
         assert_eq!(layout.session_at(Position::new(3, 2), &sessions, offset), Some(1));
         assert_eq!(layout.session_at(Position::new(3, 3), &sessions, offset), Some(1));
         assert_eq!(layout.session_at(Position::new(3, 4), &sessions, offset), Some(1));
-        assert_eq!(layout.session_at(Position::new(3, 5), &sessions, offset), Some(2));
-        assert_eq!(layout.session_at(Position::new(30, 5), &sessions, offset), None);
-        assert_eq!(layout.session_at(Position::new(3, 7), &sessions, offset), None);
+        assert_eq!(layout.session_at(Position::new(3, 5), &sessions, offset), None);
+        assert_eq!(layout.session_at(Position::new(3, 6), &sessions, offset), Some(2));
+        assert_eq!(layout.session_at(Position::new(3, 7), &sessions, offset), Some(2));
+        assert_eq!(layout.session_at(Position::new(30, 6), &sessions, offset), None);
+        assert_eq!(layout.session_at(Position::new(3, 8), &sessions, offset), None);
+
+        let short = Layout::new(Rect::new(0, 0, 80, 6)).unwrap();
+        assert_eq!(short.visible_sessions(&sessions, offset), 1);
+
+        let mut dashboard = Dashboard {
+            sessions,
+            selection: ListState::default().with_selected(Some(offset)),
+            pane: None,
+            preview: None,
+            notice: None,
+        };
+        *dashboard.selection.offset_mut() = offset;
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|frame| draw_sidebar(frame, &layout, &mut dashboard)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 2)].symbol(), "›");
+        assert_eq!(buffer[(2, 5)].symbol(), " ");
+        assert_eq!(buffer[(2, 5)].bg, BACKGROUND);
+        assert_eq!(buffer[(2, 6)].symbol(), "s");
+
+        dashboard.selection.select(Some(3));
+        terminal.draw(|frame| draw_sidebar(frame, &layout, &mut dashboard)).unwrap();
+        assert_eq!(dashboard.selection.offset(), 2);
+        assert_eq!(terminal.backend().buffer()[(0, 5)].symbol(), "›");
     }
 }
