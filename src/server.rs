@@ -113,7 +113,7 @@ impl Server {
             }
             Request::Attach { name } => {
                 let session = self.find(&name)?;
-                let attachment = session.attach()?;
+                let attachment = session.attach();
                 conn.allow_idle()?;
                 conn.send(&Reply::Ok)?;
                 let mut view = View::default();
@@ -122,6 +122,7 @@ impl Server {
                         drop(attachment);
                         return conn.send(&Reply::Ok);
                     }
+                    ensure!(attachment.is_current(), "{name} was opened in another window");
                     conn.send(&Reply::Frame(session.apply(&mut view, input)?))?;
                 }
                 Ok(())

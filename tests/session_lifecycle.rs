@@ -112,6 +112,17 @@ impl Window {
         self.input.flush().unwrap();
     }
 
+    fn wait_for_exit(&mut self) -> portable_pty::ExitStatus {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "the window is still open: {}", self.output());
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn is_open(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
     }
@@ -195,6 +206,28 @@ fn detached_shells_keep_output_and_agent_state() {
     server.run(&["stop"]);
     assert!(!server.state.path().join("endpoint.json").exists());
     assert!(server.run(&["ls"]).contains("No sessions"));
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_a_session_in_a_second_window_takes_it_over() {
+    let server = TestServer::new();
+    server.run(&["new", "shared", "--", "/bin/sh", "-c", "sleep 30"]);
+    let mut first = Window::open(&server, &["attach", "shared"]);
+    server.wait_for(&["ls"], "Attached");
+
+    let mut second = Window::open(&server, &["attach", "shared"]);
+    assert!(!first.wait_for_exit().success());
+    assert!(first.output().contains("shared was opened in another window"), "{}", first.output());
+    assert!(second.is_open());
+    assert!(server.run(&["ls"]).contains("Attached"));
+
+    // The first window closing must not release the session from the second one.
+    thread::sleep(Duration::from_millis(300));
+    assert!(server.run(&["ls"]).contains("Attached"));
+    second.press(b"\x07");
+    assert!(second.wait_for_exit().success());
+    server.wait_for(&["ls"], "Detached");
 }
 
 #[cfg(target_os = "linux")]

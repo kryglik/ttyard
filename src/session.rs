@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
     thread,
@@ -28,7 +28,8 @@ pub struct Session {
     process: Mutex<Option<PtyProcess>>,
     terminal: Arc<Mutex<Terminal>>,
     input: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
-    attached: AtomicBool,
+    /// The window that has the session open, or 0 when none has.
+    attachment: AtomicU64,
 }
 
 struct PtyProcess {
@@ -60,11 +61,25 @@ pub struct View {
     rendered: Option<vt100::Parser>,
 }
 
-pub struct Attachment<'a>(&'a AtomicBool);
+static NEXT_ATTACHMENT: AtomicU64 = AtomicU64::new(1);
+
+/// One window's hold on a session. Opening the session in another window takes it over.
+pub struct Attachment<'a> {
+    owner: &'a AtomicU64,
+    id: u64,
+}
+
+impl Attachment<'_> {
+    /// False once another window has opened the session.
+    pub fn is_current(&self) -> bool {
+        self.owner.load(Ordering::Acquire) == self.id
+    }
+}
 
 impl Drop for Attachment<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        // A window that was taken over must not release the session for the new one.
+        let _ = self.owner.compare_exchange(self.id, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
@@ -141,17 +156,14 @@ impl Session {
             process: Mutex::new(Some(PtyProcess { child, master: pair.master })),
             terminal,
             input,
-            attached: AtomicBool::new(false),
+            attachment: AtomicU64::new(0),
         })
     }
 
-    pub fn attach(&self) -> Result<Attachment<'_>> {
-        ensure!(
-            !self.attached.swap(true, Ordering::AcqRel),
-            "session {} is already attached",
-            self.name
-        );
-        Ok(Attachment(&self.attached))
+    pub fn attach(&self) -> Attachment<'_> {
+        let id = NEXT_ATTACHMENT.fetch_add(1, Ordering::Relaxed);
+        self.attachment.store(id, Ordering::Release);
+        Attachment { owner: &self.attachment, id }
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -183,7 +195,7 @@ impl Session {
             git_branch: terminal.git_branch.clone(),
             agent,
             status,
-            attached: self.attached.load(Ordering::Acquire),
+            attached: self.attachment.load(Ordering::Acquire) != 0,
             exited: terminal.exit_code.is_some(),
         }
     }
