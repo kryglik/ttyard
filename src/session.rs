@@ -1,6 +1,6 @@
 use crate::{
     agents, claude, location,
-    protocol::{self, AgentState, Frame, Input, Launch, MouseTracking, ScreenSnapshot, SessionInfo, Size},
+    protocol::{self, AgentState, ClipboardCopy, Frame, Input, Launch, MouseTracking, ScreenSnapshot, SessionInfo, Size},
 };
 use anyhow::{Context, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -59,6 +59,8 @@ pub struct View {
     revision: Option<u64>,
     size: Option<Size>,
     rendered: Option<vt100::Parser>,
+    /// How many copies the session had made when this window last looked.
+    copies: Option<u64>,
 }
 
 static NEXT_ATTACHMENT: AtomicU64 = AtomicU64::new(1);
@@ -342,6 +344,7 @@ impl Session {
                 encoding: screen_state.mouse_protocol_encoding(),
             },
             in_scrollback: view.scrollback != 0,
+            clipboard: view.new_copy(terminal.parser.callbacks()),
         })
     }
 
@@ -397,6 +400,14 @@ impl Terminal {
 }
 
 impl View {
+    /// A window gets only what programs copy while it has the session open.
+    fn new_copy(&mut self, queries: &TerminalQueries) -> Option<ClipboardCopy> {
+        match self.copies.replace(queries.copies) {
+            Some(seen) if seen != queries.copies => queries.clipboard.clone(),
+            _ => None,
+        }
+    }
+
     fn render(&mut self, screen: &mut vt100::Screen, size: Size, scrollback: usize) -> String {
         if scrollback != 0 {
             self.rendered = None;
@@ -527,13 +538,29 @@ fn prepare_windows_command(command: &mut CommandBuilder, cwd: &std::path::Path) 
     }
 }
 
+/// Frames must stay below the protocol's message limit, so larger copies are dropped.
+const MAX_CLIPBOARD_COPY: usize = 1024 * 1024;
+
 #[derive(Default)]
 struct TerminalQueries {
     response: Vec<u8>,
     cwd: Option<PathBuf>,
+    copies: u64,
+    clipboard: Option<ClipboardCopy>,
 }
 
 impl vt100::Callbacks for TerminalQueries {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, selection: &[u8], data: &[u8]) {
+        if data.len() > MAX_CLIPBOARD_COPY {
+            return;
+        }
+        self.copies += 1;
+        self.clipboard = Some(ClipboardCopy {
+            selection: String::from_utf8_lossy(selection).into_owned(),
+            data: String::from_utf8_lossy(data).into_owned(),
+        });
+    }
+
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         let [b"9", b"9", parts @ ..] = params else {
             return;

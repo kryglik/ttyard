@@ -123,6 +123,14 @@ impl Window {
         }
     }
 
+    fn wait_for_output(&self, text: &str) {
+        let start = Instant::now();
+        while !self.output().contains(text) {
+            assert!(start.elapsed() < Duration::from_secs(8), "missing {text:?} in {:?}", self.output());
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn is_open(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
     }
@@ -228,6 +236,25 @@ fn opening_a_session_in_a_second_window_takes_it_over() {
     second.press(b"\x07");
     assert!(second.wait_for_exit().success());
     server.wait_for(&["ls"], "Detached");
+}
+
+#[cfg(unix)]
+#[test]
+fn programs_can_copy_to_the_clipboard_of_the_open_window() {
+    let server = TestServer::new();
+    // Copies "old" before any window has the session open, then "new" once the test continues.
+    let program = "printf '\\033]52;c;b2xk\\007READY'; \
+        while [ ! -f \"$SHELLKEEP_TEST_CONTINUE\" ]; do sleep 0.05; done; \
+        printf '\\033]52;c;bmV3\\007COPIED'; sleep 30";
+    server.run(&["new", "copier", "--", "/bin/sh", "-c", program]);
+    server.wait_for(&["peek", "copier"], "READY");
+    let window = Window::open(&server, &["attach", "copier"]);
+    server.wait_for(&["ls"], "Attached");
+
+    fs::write(server.signal_path(), []).unwrap();
+    window.wait_for_output("\x1b]52;c;bmV3\x07");
+    window.wait_for_output("COPIED");
+    assert!(!window.output().contains("b2xk"), "a copy from before the window opened was replayed");
 }
 
 #[cfg(target_os = "linux")]

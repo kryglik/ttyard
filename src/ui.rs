@@ -4,7 +4,7 @@ mod view;
 use crate::{
     clean_exited,
     launch,
-    protocol::{self, Connection, Frame, Input, Reply, Request, ScreenSnapshot, SessionInfo, Size},
+    protocol::{self, ClipboardCopy, Connection, Frame, Input, Reply, Request, ScreenSnapshot, SessionInfo, Size},
     sessions,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +20,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, layout::{Position, Rect}, widgets::ListState};
 use std::{
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     time::{Duration, Instant},
 };
 
@@ -458,6 +458,11 @@ impl Pane {
 
     fn read(&mut self, input: Input) -> Result<bool> {
         self.frame = read_screen(&mut self.connection, &mut self.screen, input)?;
+        if let Some(sequence) = self.frame.clipboard.take().as_ref().and_then(ClipboardCopy::escape_sequence) {
+            // The terminal this window runs in owns the real clipboard.
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(sequence.as_bytes()).and_then(|()| stdout.flush());
+        }
         Ok(self.frame.screen.is_some())
     }
 }

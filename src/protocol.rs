@@ -174,6 +174,28 @@ pub struct Frame {
     pub mouse: MouseTracking,
     #[serde(default)]
     pub in_scrollback: bool,
+    /// Text that a program in the session copied since the previous frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<ClipboardCopy>,
+}
+
+/// A program's request to put text on the clipboard (OSC 52), passed on to the window's terminal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardCopy {
+    /// Which clipboard to set, such as `c` for the clipboard or `p` for the primary selection.
+    pub selection: String,
+    /// The copied text, encoded as base64.
+    pub data: String,
+}
+
+impl ClipboardCopy {
+    /// The escape sequence that asks a terminal to set its clipboard.
+    /// Returns `None` for characters that could end the sequence early.
+    pub fn escape_sequence(&self) -> Option<String> {
+        let selection = self.selection.bytes().all(|byte| b"cpqs01234567".contains(&byte));
+        let data = self.data.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte));
+        (selection && data).then(|| format!("\x1b]52;{};{}\x07", self.selection, self.data))
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]

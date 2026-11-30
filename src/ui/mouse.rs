@@ -112,6 +112,7 @@ mod tests {
             bracketed_paste: false,
             mouse: MouseTracking { mode: MouseProtocolMode::ButtonMotion, encoding: MouseProtocolEncoding::Sgr },
             in_scrollback: false,
+            clipboard: None,
         };
         let left = MouseButton::Left;
         let click = mouse.input(event(MouseEventKind::Down(left), 28, 4), pane, Size::default(), &frame).unwrap();
