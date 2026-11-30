@@ -14,6 +14,8 @@ use std::{
 struct TestServer {
     state: tempfile::TempDir,
     exe: PathBuf,
+    /// Folders searched before the usual PATH, for stand-in programs.
+    path: Option<PathBuf>,
 }
 
 impl TestServer {
@@ -25,16 +27,26 @@ impl TestServer {
         Self {
             state: tempfile::Builder::new().prefix("ttyard-").tempdir().unwrap(),
             exe,
+            path: None,
         }
     }
 
+    fn search_path(&self) -> Option<std::ffi::OsString> {
+        let first = self.path.as_ref()?;
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        std::env::join_paths(std::iter::once(first.clone()).chain(std::env::split_paths(&rest))).ok()
+    }
+
     fn command(&self, args: &[&str]) -> Output {
-        Command::new(&self.exe)
+        let mut command = Command::new(&self.exe);
+        command
             .args(args)
             .env("SHELLKEEP_STATE_DIR", self.state.path())
-            .env("SHELLKEEP_TEST_CONTINUE", self.signal_path())
-            .output()
-            .expect("run yd")
+            .env("SHELLKEEP_TEST_CONTINUE", self.signal_path());
+        if let Some(path) = self.search_path() {
+            command.env("PATH", path);
+        }
+        command.output().expect("run yd")
     }
 
     fn run(&self, args: &[&str]) -> String {
@@ -255,6 +267,111 @@ fn programs_can_copy_to_the_clipboard_of_the_open_window() {
     window.wait_for_output("\x1b]52;c;bmV3\x07");
     window.wait_for_output("COPIED");
     assert!(!window.output().contains("b2xk"), "a copy from before the window opened was replayed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mark_stays_until_the_session_is_opened() {
+    let server = TestServer::new();
+    server.run(&["new", "later", "--", "/bin/sh", "-c", "sleep 30"]);
+    server.run(&["mark", "later"]);
+    assert!(server.run(&["ls"]).contains("MARKED"));
+    server.run(&["unmark", "later"]);
+    assert!(!server.run(&["ls"]).contains("MARKED"));
+
+    server.run(&["mark", "later"]);
+    let _window = Window::open(&server, &["attach", "later"]);
+    server.wait_for(&["ls"], "Attached");
+    assert!(!server.run(&["ls"]).contains("MARKED"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sessions_of_a_server_that_died_can_be_restored() {
+    // A stand-in for Claude that shows its arguments and folder.
+    let bin = tempfile::Builder::new().prefix("ttyard-bin-").tempdir().unwrap();
+    let claude = bin.path().join("claude");
+    fs::write(
+        &claude,
+        "#!/bin/sh\nif [ \"$1\" = agents ]; then echo '[]'; exit 0; fi\necho \"FAKE CLAUDE $* IN $(pwd)\"\nsleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let project = tempfile::Builder::new().prefix("ttyard-project-").tempdir().unwrap();
+    let project = project.path().canonicalize().unwrap();
+    let mut server = TestServer::new();
+    server.path = Some(bin.path().to_path_buf());
+
+    // Start a shell, then Claude inside it, the way people usually do.
+    server.run(&["new", "--cwd", project.to_str().unwrap(), "--", "/bin/sh"]);
+    let mut window = Window::open(&server, &["attach", "shell-1"]);
+    server.wait_for(&["ls"], "Attached");
+    window.press(b"claude --model opus\r");
+    server.wait_for(&["peek", "shell-1"], "FAKE CLAUDE --model opus");
+    let saved = server.state.path().join("sessions.json");
+    let start = Instant::now();
+    while !fs::read_to_string(&saved).unwrap_or_default().contains("claude --continue") {
+        assert!(start.elapsed() < Duration::from_secs(8), "the session was not saved");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    kill_server(&server);
+    drop(window);
+    assert!(server.run(&["ls"]).contains("No sessions"));
+    let restored = server.run(&["restore"]);
+    assert_eq!(restored.trim(), "shell-1");
+    let screen = server.wait_for(&["peek", "shell-1"], "FAKE CLAUDE --continue");
+    assert!(screen.contains(&format!("IN {}", project.display())), "{screen}");
+    assert!(server.run(&["restore"]).contains("No sessions to restore"));
+}
+
+/// Claude lists only the sessions in its own config folder, which `CLAUDE_CONFIG_DIR` can move.
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_status_comes_from_its_own_config_folder() {
+    let bin = tempfile::Builder::new().prefix("ttyard-bin-").tempdir().unwrap();
+    let config = tempfile::Builder::new().prefix("ttyard-claude-").tempdir().unwrap();
+    let claude = bin.path().join("claude");
+    // The stand-in registers itself in its config folder, like Claude, and reports itself busy.
+    fs::write(
+        &claude,
+        "#!/bin/sh\n\
+         if [ \"$1\" = agents ]; then\n\
+           if [ -f \"$CLAUDE_CONFIG_DIR/pid\" ]; then echo \"[{\\\"pid\\\":$(cat \"$CLAUDE_CONFIG_DIR/pid\"),\\\"status\\\":\\\"busy\\\"}]\"; else echo '[]'; fi\n\
+           exit 0\n\
+         fi\n\
+         echo $$ > \"$CLAUDE_CONFIG_DIR/pid\"\n\
+         while :; do echo working; sleep 0.5; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut server = TestServer::new();
+    server.path = Some(bin.path().to_path_buf());
+    let program = format!("CLAUDE_CONFIG_DIR='{}' claude", config.path().display());
+    server.run(&["new", "work", "--", "/bin/sh", "-c", &program]);
+    let listing = server.wait_for(&["ls"], "Working");
+    assert!(listing.lines().any(|line| line.starts_with("work") && line.contains("Claude Code")), "{listing}");
+}
+
+#[cfg(target_os = "linux")]
+fn kill_server(server: &TestServer) {
+    let marker = format!("SHELLKEEP_STATE_DIR={}", server.state.path().display());
+    let pid = fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .find(|pid| {
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let environ = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            cmdline.split(|byte| *byte == 0).any(|arg| arg == b"__serve")
+                && environ.split(|byte| *byte == 0).any(|entry| entry == marker.as_bytes())
+        })
+        .expect("find the test server");
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let start = Instant::now();
+    while fs::metadata(format!("/proc/{pid}")).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the server is still running");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(target_os = "linux")]

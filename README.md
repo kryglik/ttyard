@@ -30,9 +30,11 @@ TTYard starts PowerShell by default.
 
 The left sidebar shows sessions and agent status. In the dashboard, press **Ctrl+G** to focus the sidebar while keeping the terminal in view. Use **↑** and **↓** to preview sessions, then press **Enter** to attach and send input. Press **N** to open a shell, **C** for Claude Code, or **Q** to quit from the sidebar.
 
+Press **M** to mark the selected session as one to come back to. The sidebar shows **MARKED** until you open the session.
+
 Auto-named sessions use the current folder name as their sidebar label. The current Git branch appears beneath the title in a checkout.
 
-Click a session in the sidebar to switch to it. Use the mouse wheel over the sidebar to scroll the session list, or over an attached terminal to scroll its history. Programs that enable mouse tracking receive mouse input in the active pane when it is managed by the updated background server. In Windows Terminal, hold **Shift** while dragging to select text. [Windows Terminal selection](https://learn.microsoft.com/en-us/windows/terminal/selection)
+Click a session in the sidebar to switch to it. Use the mouse wheel over the sidebar to scroll the session list, or over an attached terminal to scroll its history. Programs that enable mouse tracking receive mouse input in the active pane when it is managed by the updated background server. Hold **Shift** while dragging to select text with your terminal, as in Windows Terminal or Konsole. Programs that copy text themselves, such as Claude Code's `/copy`, reach your terminal's clipboard through the open window. [Windows Terminal selection](https://learn.microsoft.com/en-us/windows/terminal/selection)
 
 Inside a terminal, **Shift+Page Up** and **Shift+Page Down** scroll through its history. When the shell exits, focus returns to the sidebar and the last screen stays visible.
 
@@ -53,6 +55,8 @@ Run `yd` when TTYard's executable is on your PATH. Each session starts in the di
 | `yd attach dev` | Reconnect to the shell. Press **Ctrl+G** to detach. |
 | `yd peek research` | Print the latest visible screen. |
 | `yd close dev` | End the session and remove it from the list. |
+| `yd mark dev` | Mark the session until it is opened. `yd unmark dev` clears the mark. |
+| `yd restore` | Start the sessions the last server left running. `yd restore --forget` drops them. |
 | `yd clean` | Clear all exited sessions from the list. |
 | `yd stop` | Stop the background server after all sessions exit. |
 
@@ -60,12 +64,14 @@ Run `yd` when TTYard's executable is on your PATH. Each session starts in the di
 
 `yd claude` uses per-session hooks to show when Claude is working, waiting for permission, done with a turn, or has reported an error. Claude Code needs to be installed, on PATH and configured for use. To pass arguments to Claude, use `yd claude research -- --continue` or put other Claude flags after `--`. [Claude Code hooks reference](https://code.claude.com/docs/en/hooks)
 
-Run `cd` to your project and then `claude` in any TTYard shell. The sidebar identifies Claude and shows **Working**, **Waiting**, or **Idle** from Claude's session status. For older Claude releases, TTYard reads cues from the visible terminal and shows **Running** when the state is unclear. [Claude Code session status](https://code.claude.com/docs/en/agent-view#list-sessions-as-json)
+Run `cd` to your project and then `claude` in any TTYard shell. The sidebar identifies Claude and shows **Working**, **Waiting**, or **Idle** from Claude's session status, read from the config folder each Claude uses (`CLAUDE_CONFIG_DIR`). Claude counts background shells it is waiting for as working. For older Claude releases, TTYard reads cues from the visible terminal and shows **Running** when the state is unclear. [Claude Code session status](https://code.claude.com/docs/en/agent-view#list-sessions-as-json)
 
 When Claude finishes a turn, the sidebar marks it **DONE**. Opening the session changes it to **IDLE**. If the pane is already open, press a key or click inside it to acknowledge the result.
 
 TTYard also detects Codex, Gemini CLI, OpenCode, GitHub Copilot CLI, Aider, and Qwen Code. For those sessions, **Output** means the terminal recently produced output and **Quiet** means it has been silent for a few seconds. A custom program can use `yd new review --agent "Custom Agent" -- my-agent` and report its state from inside the session with `yd report working`, `waiting`, `done`, `idle`, or `error`.
 
 Sessions and their recent screen history live in memory. They survive client detach and terminal closure, and end if the background server or machine shuts down.
+
+TTYard remembers each running session's folder and program in `~/.local/state/ttyard`. If the server stops with sessions still running, after a crash, logout, or reboot, the dashboard offers **R** to restore them, and `yd restore` does the same. A restored shell starts in the same folder, and the agent you started in it is typed again. Claude comes back in the same conversation with `claude --resume`, with the same `CLAUDE_CONFIG_DIR`. Sessions you close or exit are not restored. On Windows and macOS, restored sessions start in the same folder without the agent.
 
 After an upgrade, let your existing shells exit, run `yd stop`, then create a session with `yd new` to start the updated server.

@@ -4,11 +4,12 @@ mod ipc;
 mod legacy_cleanup;
 mod location;
 mod protocol;
+mod saved;
 mod server;
 mod session;
 mod ui;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
 use protocol::{AgentState, Launch, Reply, Request, ServerId, SessionInfo, Size};
 use std::{env, io::IsTerminal, path::PathBuf};
@@ -54,6 +55,16 @@ enum Command {
     Peek { name: String },
     /// End a session and remove it from the list.
     Close { name: String },
+    /// Mark a session to come back to. Opening it clears the mark.
+    Mark { name: String },
+    /// Clear a session's mark.
+    Unmark { name: String },
+    /// Start the sessions that were running when the server last stopped unexpectedly.
+    Restore {
+        /// Forget those sessions instead.
+        #[arg(long)]
+        forget: bool,
+    },
     /// Remove all exited sessions from the list.
     Clean,
     /// Stop the background server once all sessions have exited.
@@ -96,6 +107,24 @@ fn run(cli: Cli) -> Result<()> {
         Command::Close { name } => {
             required_request(Request::Close { name })?;
         }
+        Command::Mark { name } => {
+            required_request(Request::Mark { name, marked: true })?;
+        }
+        Command::Unmark { name } => {
+            required_request(Request::Mark { name, marked: false })?;
+        }
+        Command::Restore { forget: true } => {
+            saved::keep_restorable(&[], session_list()?.is_some())?;
+        }
+        Command::Restore { forget: false } => {
+            let restored = restore()?;
+            if restored.is_empty() {
+                println!("No sessions to restore.");
+            }
+            for name in restored {
+                println!("{name}");
+            }
+        }
         Command::Clean => {
             println!("{}", clean_exited()?);
         }
@@ -125,21 +154,59 @@ fn launch(
         None => env::current_dir().context("get working directory")?,
     };
     ensure!(cwd.is_dir(), "working directory {} is unavailable", cwd.display());
-    let launch = Launch {
-        name,
-        agent,
-        command,
-        claude,
-        cwd,
-        env: env::vars_os()
-            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-            .collect(),
-        size: if std::io::stdout().is_terminal() {
-            Size::current()
+    start(Launch { name, agent, command, claude, cwd, env: client_env(), size: terminal_size(), input: None })
+}
+
+fn client_env() -> Vec<(String, String)> {
+    env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+fn terminal_size() -> Size {
+    if std::io::stdout().is_terminal() { Size::current() } else { Size::default() }
+}
+
+/// Starts the sessions the last server left running. Sessions that cannot start stay saved.
+fn restore() -> Result<Vec<String>> {
+    let sessions = saved::restorable(session_list()?.is_some())?;
+    let mut restored = Vec::new();
+    let mut failed = Vec::new();
+    let mut errors = Vec::new();
+    for saved in sessions {
+        let result = if saved.cwd.is_dir() {
+            start(Launch {
+                name: saved.name.clone(),
+                agent: saved.agent.clone(),
+                command: saved.command.clone(),
+                claude: saved.claude,
+                cwd: saved.cwd.clone(),
+                env: client_env(),
+                size: terminal_size(),
+                input: saved.typed.clone(),
+            })
         } else {
-            Size::default()
-        },
-    };
+            Err(anyhow!("the folder is gone"))
+        };
+        match result {
+            Ok(name) => restored.push(name),
+            Err(err) => {
+                errors.push(format!("{} in {}: {err:#}", saved.name.as_deref().unwrap_or("a session"), saved.cwd.display()));
+                failed.push(saved);
+            }
+        }
+    }
+    saved::keep_restorable(&failed, true)?;
+    ensure!(
+        errors.is_empty(),
+        "could not restore {} of the sessions. Run yd restore --forget to drop them.\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
+    Ok(restored)
+}
+
+fn start(launch: Launch) -> Result<String> {
     let mut connection = protocol::open(Request::Create(launch), true)?
         .context("no session server is running")?;
     let Reply::Created(name) = connection.reply()? else {
@@ -218,7 +285,7 @@ fn print_sessions(sessions: &[SessionInfo]) {
             session.name,
             session.agent.as_deref().unwrap_or("Shell"),
             session.status,
-            session.view(),
+            if session.marked { format!("{}  MARKED", session.view()) } else { session.view().into() },
         );
     }
 }

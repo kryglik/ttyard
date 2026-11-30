@@ -5,6 +5,8 @@ use crate::{
     clean_exited,
     launch,
     protocol::{self, ClipboardCopy, Connection, Frame, Input, Reply, Request, ScreenSnapshot, SessionInfo, Size},
+    restore,
+    saved,
     sessions,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -185,6 +187,8 @@ struct Dashboard {
     pane: Option<Pane>,
     preview: Option<Preview>,
     notice: Option<String>,
+    /// Sessions that the last server left running, for `R` to start again.
+    restorable: usize,
 }
 
 impl Dashboard {
@@ -195,7 +199,9 @@ impl Dashboard {
             pane: None,
             preview: None,
             notice: None,
+            restorable: 0,
         };
+        dashboard.count_restorable();
         dashboard.refresh()?;
         Ok(dashboard)
     }
@@ -212,7 +218,14 @@ impl Dashboard {
             .unwrap_or_else(|| old_index.min(updated.len().saturating_sub(1)));
         self.selection.select((!updated.is_empty()).then_some(index));
         self.sessions = updated;
+        self.count_restorable();
         Ok(true)
+    }
+
+    /// The list changes when a server starts, which is also when restorable sessions appear.
+    fn count_restorable(&mut self) {
+        // A server with no sessions has nothing in its live list, so this matches either way.
+        self.restorable = saved::restorable(!self.sessions.is_empty()).map_or(0, |sessions| sessions.len());
     }
 
     fn refresh_preview(&mut self, size: Size, poll: bool) -> bool {
@@ -298,6 +311,26 @@ impl Dashboard {
             }
             KeyCode::Enter => {
                 self.open_selected(index, area);
+            }
+            KeyCode::Char('m' | 'M') => {
+                if let Some(session) = self.sessions.get(index) {
+                    let request = Request::Mark { name: session.name.clone(), marked: !session.marked };
+                    let result = protocol::request(request, false).and_then(|_| self.refresh());
+                    if let Err(err) = result {
+                        self.notice = Some(format!("{err:#}"));
+                    }
+                }
+            }
+            KeyCode::Char('r' | 'R') if self.restorable > 0 => {
+                let result = restore();
+                self.notice = Some(match &result {
+                    Ok(names) => format!("Restored {} sessions.", names.len()),
+                    Err(err) => format!("{err:#}").replace('\n', " "),
+                });
+                if let Err(err) = self.refresh() {
+                    self.notice = Some(format!("{err:#}"));
+                }
+                self.count_restorable();
             }
             KeyCode::Char('n' | 'N' | 'c' | 'C') => {
                 let claude = matches!(key.code, KeyCode::Char('c' | 'C'));

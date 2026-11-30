@@ -22,6 +22,7 @@ const ACCENT: Color = Color::Rgb(133, 221, 236);
 const WAITING: Color = Color::Rgb(255, 216, 136);
 const DONE: Color = Color::Rgb(155, 226, 177);
 const ERROR: Color = Color::Rgb(255, 155, 155);
+const MARKED: Color = Color::Rgb(240, 150, 230);
 const SESSION_GAP: u16 = 1;
 
 pub(super) struct Layout {
@@ -106,7 +107,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
     } else if let Some(preview) = &dashboard.preview {
         draw_screen(frame, layout.pane, preview.screen.screen(), false);
     } else {
-        let prompt = if dashboard.sessions.is_empty() {
+        let prompt = if dashboard.restorable > 0 {
+            Paragraph::new(format!(
+                "Press R to restore {} sessions from the last server, or N to start a shell.",
+                dashboard.restorable
+            ))
+        } else if dashboard.sessions.is_empty() {
             Paragraph::new("Press N to start a shell.")
         } else {
             Paragraph::new("Click a session or press Enter to open it.")
@@ -117,13 +123,21 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
         );
     }
 
+    let restore = if dashboard.restorable > 0 { "  R Restore" } else { "" };
     let keys = match (dashboard.pane.is_some(), direct_attach, layout.footer.width >= 64) {
-        (true, true, true) => " Ctrl+G Detach    Shift+Page Up/Down Scroll",
-        (true, true, false) => " Ctrl+G Detach",
-        (true, false, true) => " Ctrl+G Sidebar    Shift+Page Up/Down Scroll",
-        (true, false, false) => " Ctrl+G Sidebar",
-        (false, _, true) => " ↑/↓ Preview  Enter Open  N Shell  C Claude  X Clean  Q Quit",
-        (false, _, false) => " ↑↓ Preview  ↵ Open  N New  Q Quit",
+        (true, true, true) => " Ctrl+G Detach    Shift+Page Up/Down Scroll".into(),
+        (true, true, false) => " Ctrl+G Detach".into(),
+        (true, false, true) => " Ctrl+G Sidebar    Shift+Page Up/Down Scroll".into(),
+        (true, false, false) => " Ctrl+G Sidebar".into(),
+        (false, _, _) => [
+            format!(" ↑/↓ Preview  Enter Open  N Shell  C Claude  M Mark{restore}  X Clean  Q Quit"),
+            format!(" ↑/↓ Preview  Enter Open  N Shell  C Claude  M Mark{restore}  Q Quit"),
+            format!(" ↑↓ Preview  ↵ Open  N New  M Mark{restore}  Q Quit"),
+            " ↑↓ Preview  ↵ Open  N New  Q Quit".to_string(),
+        ]
+        .into_iter()
+        .find(|keys| keys.chars().count() <= usize::from(layout.footer.width))
+        .unwrap_or_else(|| " ↵ Open  Q Quit".into()),
     };
     let footer_style = Style::new().bg(BACKGROUND);
     let footer = if let Some(notice) = dashboard.notice.as_deref() {
@@ -202,7 +216,7 @@ fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
     };
     let status = Span::styled(label, Style::new().fg(color));
     let separator = Span::styled(" · ", Style::new().fg(SECONDARY));
-    let details = match session.agent.as_deref() {
+    let mut details = match session.agent.as_deref() {
         Some(CLAUDE_CODE) if matches!(label, "DONE" | "IDLE") => {
             vec![status, separator, Span::raw("Claude")]
         }
@@ -210,6 +224,10 @@ fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
         Some(agent) => vec![status, separator, Span::raw(agent)],
         None => vec![status],
     };
+    if session.marked {
+        let mark = Span::styled("MARKED", Style::new().fg(MARKED).add_modifier(Modifier::BOLD));
+        details.splice(0..0, [mark, Span::styled(" · ", Style::new().fg(SECONDARY))]);
+    }
     let title = session.directory_name.as_deref().unwrap_or(&session.name);
     let mut lines = Vec::with_capacity(usize::from(session_height(session)));
     lines.push(Line::styled(title, Style::new().fg(TEXT)));
@@ -313,6 +331,7 @@ mod tests {
             status: "Waiting for you".to_string(),
             attached: false,
             exited: false,
+            marked: false,
         };
         let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
         terminal
@@ -327,6 +346,16 @@ mod tests {
         assert_eq!(row(2).trim_end(), "Claude · Waiting");
         assert_eq!(buffer[(0, 1)].fg, SECONDARY);
         assert_eq!(buffer[(9, 2)].fg, WAITING);
+
+        let marked = SessionInfo { marked: true, ..session };
+        let mut terminal = Terminal::new(TestBackend::new(30, 3)).unwrap();
+        terminal
+            .draw(|frame| frame.render_widget(List::new([session_item(&marked, false)]), frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = (0..30).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        assert_eq!(row.trim_end(), "MARKED · Claude · Waiting");
+        assert_eq!(buffer[(0, 2)].fg, MARKED);
     }
 
     #[test]
@@ -340,6 +369,7 @@ mod tests {
             status: "Ready".to_string(),
             attached: false,
             exited: false,
+            marked: false,
         }).collect();
         let offset = 1;
         assert_eq!(layout.visible_sessions(&sessions, offset), 2);
@@ -363,6 +393,7 @@ mod tests {
             pane: None,
             preview: None,
             notice: None,
+            restorable: 0,
         };
         *dashboard.selection.offset_mut() = offset;
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();

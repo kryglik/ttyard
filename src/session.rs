@@ -1,5 +1,6 @@
 use crate::{
     agents, claude, location,
+    saved::{self, SavedSession},
     protocol::{self, AgentState, ClipboardCopy, Frame, Input, Launch, MouseTracking, ScreenSnapshot, SessionInfo, Size},
 };
 use anyhow::{Context, Result, ensure};
@@ -9,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
     thread,
@@ -30,6 +31,11 @@ pub struct Session {
     input: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
     /// The window that has the session open, or 0 when none has.
     attachment: AtomicU64,
+    marked: AtomicBool,
+    /// How the session was started, to start it again after the server stops unexpectedly.
+    launch: SavedSession,
+    /// The last program seen running inside the shell.
+    typed: Mutex<Option<String>>,
 }
 
 struct PtyProcess {
@@ -91,6 +97,18 @@ impl Session {
         let size = launch.size.bounded();
         let cwd = launch.cwd.clone();
         let directory_title = launch.name.is_none();
+        let saved_launch = SavedSession {
+            name: launch.name.clone(),
+            cwd: cwd.clone(),
+            command: launch.command.clone(),
+            claude: launch.claude,
+            agent: launch.agent.clone(),
+            typed: launch.input.clone(),
+        };
+        let typed = launch.input.clone();
+        if let Some(line) = &typed {
+            ensure!(line.len() <= 4096 && !line.contains(char::is_control), "typed input must be one line of text");
+        }
         let (command, pinned_agent) = prepare_command(launch, &name, &id)?;
         let pair = native_pty_system().openpty(pty_size(size)).context("open terminal")?;
         let mut reader = pair.master.try_clone_reader()?;
@@ -150,6 +168,9 @@ impl Session {
 
         let child = pair.slave.spawn_command(command).context("start terminal command")?;
         drop(pair.slave);
+        if let Some(line) = typed {
+            type_when_ready(&terminal, &input, line);
+        }
         Ok(Self {
             name,
             id,
@@ -159,13 +180,50 @@ impl Session {
             terminal,
             input,
             attachment: AtomicU64::new(0),
+            marked: AtomicBool::new(false),
+            typed: Mutex::new(saved_launch.typed.clone()),
+            launch: saved_launch,
         })
     }
 
+    /// Opening a session in a window also clears its mark.
     pub fn attach(&self) -> Attachment<'_> {
         let id = NEXT_ATTACHMENT.fetch_add(1, Ordering::Relaxed);
         self.attachment.store(id, Ordering::Release);
+        self.marked.store(false, Ordering::Release);
         Attachment { owner: &self.attachment, id }
+    }
+
+    pub fn set_marked(&self, marked: bool) {
+        self.marked.store(marked, Ordering::Release);
+    }
+
+    /// What `yd restore` needs to start this session again, or `None` once it has exited.
+    /// `typed` is a program running inside the shell. `claude_session` is the conversation when
+    /// Claude is the session's own program.
+    pub fn saved(&self, typed: Option<String>, claude_session: Option<&str>) -> Option<SavedSession> {
+        let terminal = self.terminal.lock().unwrap();
+        if terminal.exit_code.is_some() || terminal.closed {
+            return None;
+        }
+        let mut saved = self.launch.clone();
+        saved.cwd = terminal.cwd.clone();
+        drop(terminal);
+        if self.launch.claude {
+            saved.command = saved::resume_args(claude_session);
+        } else if let Some(program) = saved.command.first()
+            && agents::agent_name(program) == Some(agents::CLAUDE_CODE)
+        {
+            saved.command.truncate(1);
+            saved.command.extend(saved::resume_args(claude_session));
+        }
+        // Remember the last program after it exits too: shutting down can stop it before the server.
+        let mut last = self.typed.lock().unwrap();
+        if typed.is_some() {
+            *last = typed;
+        }
+        saved.typed = last.clone();
+        Some(saved)
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -198,6 +256,7 @@ impl Session {
             agent,
             status,
             attached: self.attachment.load(Ordering::Acquire) != 0,
+            marked: self.marked.load(Ordering::Acquire),
             exited: terminal.exit_code.is_some(),
         }
     }
@@ -431,6 +490,32 @@ impl View {
         self.size = Some(size);
         formatted
     }
+}
+
+/// Types a line once the program has drawn something, so a shell's own startup cannot swallow it.
+fn type_when_ready(terminal: &Arc<Mutex<Terminal>>, input: &Arc<Mutex<Option<SyncSender<Vec<u8>>>>>, line: String) {
+    let terminal = Arc::downgrade(terminal);
+    let input = Arc::downgrade(input);
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let Some(terminal) = terminal.upgrade() else {
+                return;
+            };
+            if terminal.lock().unwrap().last_output.is_some() {
+                break;
+            }
+            drop(terminal);
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Give the shell a moment to finish its prompt after the first output.
+        thread::sleep(Duration::from_millis(200));
+        if let Some(input) = input.upgrade()
+            && let Some(sender) = input.lock().unwrap().as_ref()
+        {
+            let _ = sender.try_send(format!("{line}\r").into_bytes());
+        }
+    });
 }
 
 fn pty_size(size: Size) -> PtySize {

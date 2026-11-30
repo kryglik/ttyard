@@ -86,6 +86,15 @@ pub fn claude_command(mut args: Vec<String>) -> Result<Vec<String>> {
 pub struct AgentProcesses {
     system: Option<System>,
     cwds: HashMap<u32, PathBuf>,
+    commands: HashMap<DetectedAgent, Option<AgentCommand>>,
+}
+
+/// How an agent process was started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentCommand {
+    pub argv: Vec<String>,
+    /// Claude keeps its settings and its list of sessions here instead of `~/.claude`.
+    pub claude_config_dir: Option<String>,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -119,6 +128,22 @@ impl AgentProcesses {
 
     pub fn cwd(&self, pid: u32) -> Option<&Path> {
         self.cwds.get(&pid).map(PathBuf::as_path)
+    }
+
+    /// Reads an agent's command once and keeps it while the process runs. Only Linux can read
+    /// another process's environment cheaply, so other systems return `None`.
+    pub fn command(&mut self, agent: DetectedAgent) -> Option<&AgentCommand> {
+        self.commands.entry(agent).or_insert_with(|| {
+            #[cfg(target_os = "linux")]
+            return procfs::command(agent.pid);
+            #[cfg(not(target_os = "linux"))]
+            None
+        }).as_ref()
+    }
+
+    /// Forgets the commands of agents that have exited.
+    pub fn keep_commands(&mut self, agents: &[DetectedAgent]) {
+        self.commands.retain(|agent, _| agents.contains(agent));
     }
 
     fn detect_with_sysinfo(&mut self, roots: &[u32]) -> HashMap<u32, DetectedAgent> {
@@ -232,6 +257,17 @@ mod procfs {
 
     pub fn cwd(pid: u32) -> Option<PathBuf> {
         fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+
+    pub fn command(pid: u32) -> Option<super::AgentCommand> {
+        let argv = cmdline(pid).into_iter().map(OsString::into_string).collect::<Result<Vec<_>, _>>().ok()?;
+        let environment = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let claude_config_dir = environment
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(b"CLAUDE_CONFIG_DIR="))
+            .filter(|dir| !dir.is_empty())
+            .and_then(|dir| String::from_utf8(dir.to_vec()).ok());
+        (!argv.is_empty()).then_some(super::AgentCommand { argv, claude_config_dir })
     }
 
     /// Searches breadth first so the agent closest to the shell wins.

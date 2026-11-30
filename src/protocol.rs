@@ -42,6 +42,8 @@ pub enum Request {
     Clean,
     Report { id: String, state: AgentState },
     Stop,
+    /// Marks a session for the user to come back to. Opening the session clears the mark.
+    Mark { name: String, marked: bool },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,6 +55,9 @@ pub struct Launch {
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub size: Size,
+    /// A command line typed into the session once its program is ready.
+    #[serde(default)]
+    pub input: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
@@ -120,6 +125,8 @@ pub struct SessionInfo {
     pub status: String,
     pub attached: bool,
     pub exited: bool,
+    #[serde(default)]
+    pub marked: bool,
 }
 
 impl SessionInfo {
@@ -309,6 +316,10 @@ pub fn state_dir() -> Result<PathBuf> {
     if let Some(path) = env::var_os("SHELLKEEP_STATE_DIR") {
         return Ok(std::path::absolute(path)?);
     }
+    default_state_dir()
+}
+
+pub fn default_state_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(unix)]

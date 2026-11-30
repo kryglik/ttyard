@@ -1,11 +1,11 @@
 use crate::{
-    agents::{CLAUDE_CODE, DetectedAgent},
+    agents::DetectedAgent,
     protocol::AgentState,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
@@ -63,44 +63,57 @@ impl Activity {
 
 #[derive(Default)]
 pub struct StatusMonitor {
-    query: Option<StatusQuery>,
+    queries: Vec<StatusQuery>,
     next_query: Option<Instant>,
     last_query: Option<Instant>,
     states: HashMap<DetectedAgent, AgentState>,
+    conversations: HashMap<DetectedAgent, String>,
 }
 
 impl StatusMonitor {
-    /// `last_output` is the latest terminal output from any of these agents.
-    pub fn update(&mut self, agents: &HashMap<u32, DetectedAgent>, last_output: Option<Instant>, state_dir: &Path) {
-        if !agents.values().any(|agent| agent.name == CLAUDE_CODE) {
-            self.query = None;
-            self.last_query = None;
-            self.states.clear();
+    /// `agents` lists Claude processes with their `CLAUDE_CONFIG_DIR`, since Claude lists only the
+    /// sessions that share its config folder. `last_output` is the latest output from any of them.
+    pub fn update(&mut self, agents: &[(DetectedAgent, Option<String>)], last_output: Option<Instant>, state_dir: &Path) {
+        if agents.is_empty() {
+            *self = Self::default();
             return;
         }
 
-        if let Some(mut query) = self.query.take() {
-            let result = query.child.try_wait();
-            if matches!(result, Ok(None)) && Instant::now() < query.deadline {
-                self.query = Some(query);
+        if !self.queries.is_empty() {
+            let now = Instant::now();
+            if self.queries.iter_mut().any(|query| matches!(query.child.try_wait(), Ok(None)) && now < query.deadline) {
                 return;
             }
-            let states = result
-                .ok()
-                .flatten()
-                .filter(|status| status.success())
-                .and_then(|_| query.read().ok());
-            let delay = if states.is_some() {
-                QUERY_INTERVAL
-            } else {
-                QUERY_BACKOFF
-            };
-            self.states = states.unwrap_or_default();
-            self.next_query = Some(Instant::now() + delay);
+            let mut answered = false;
+            self.states.clear();
+            for mut query in self.queries.drain(..) {
+                let finished = matches!(query.child.try_wait(), Ok(Some(status)) if status.success());
+                let Some(listed) = finished.then(|| query.read().ok()).flatten() else {
+                    continue;
+                };
+                answered = true;
+                for (agent, listed) in listed {
+                    if let Some(state) = listed.state {
+                        self.states.insert(agent, state);
+                    }
+                    if let Some(id) = listed.conversation {
+                        self.conversations.insert(agent, id);
+                    }
+                }
+            }
+            self.conversations.retain(|agent, _| agents.iter().any(|(running, _)| running == agent));
+            self.next_query = Some(now + if answered { QUERY_INTERVAL } else { QUERY_BACKOFF });
         } else if self.next_query.is_none_or(|time| Instant::now() >= time)
             && self.query_is_stale(last_output)
         {
-            self.query = StatusQuery::start(agents, state_dir).ok();
+            let mut folders = BTreeMap::<Option<&str>, Vec<DetectedAgent>>::new();
+            for (agent, folder) in agents {
+                folders.entry(folder.as_deref()).or_default().push(*agent);
+            }
+            self.queries = folders
+                .into_iter()
+                .filter_map(|(folder, agents)| StatusQuery::start(agents, folder, state_dir).ok())
+                .collect();
             self.last_query = Some(Instant::now());
             self.next_query = Some(Instant::now() + QUERY_BACKOFF);
         }
@@ -108,6 +121,11 @@ impl StatusMonitor {
 
     pub fn state(&self, agent: DetectedAgent) -> Option<AgentState> {
         self.states.get(&agent).copied()
+    }
+
+    /// The conversation a Claude process has open, from the last query that listed it.
+    pub fn conversation(&self, agent: DetectedAgent) -> Option<&str> {
+        self.conversations.get(&agent).map(String::as_str)
     }
 
     /// Each query starts a new Claude process, which uses about 0.15 s of CPU.
@@ -126,7 +144,7 @@ struct StatusQuery {
 }
 
 impl StatusQuery {
-    fn start(agents: &HashMap<u32, DetectedAgent>, state_dir: &Path) -> Result<Self> {
+    fn start(agents: Vec<DetectedAgent>, config_dir: Option<&str>, state_dir: &Path) -> Result<Self> {
         #[cfg(windows)]
         let names = ["claude.exe", "claude.cmd", "claude.bat"];
         #[cfg(unix)]
@@ -148,6 +166,10 @@ impl StatusQuery {
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(Stdio::null());
+        match config_dir {
+            Some(dir) => command.env("CLAUDE_CONFIG_DIR", dir),
+            None => command.env_remove("CLAUDE_CONFIG_DIR"),
+        };
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -157,16 +179,12 @@ impl StatusQuery {
         Ok(Self {
             child: command.spawn()?,
             output,
-            agents: agents
-                .values()
-                .copied()
-                .filter(|agent| agent.name == CLAUDE_CODE)
-                .collect(),
+            agents,
             deadline: Instant::now() + QUERY_TIMEOUT,
         })
     }
 
-    fn read(&mut self) -> Result<HashMap<DetectedAgent, AgentState>> {
+    fn read(&mut self) -> Result<HashMap<DetectedAgent, Listed>> {
         self.output.seek(SeekFrom::Start(0))?;
         read_states(
             BufReader::new((&mut self.output).take(MAX_RESPONSE)),
@@ -184,33 +202,49 @@ impl Drop for StatusQuery {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct Listed {
+    state: Option<AgentState>,
+    conversation: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct ListedSession {
     pid: Option<u32>,
     status: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
 }
 
-fn read_states(
-    reader: impl Read,
-    agents: &[DetectedAgent],
-) -> Result<HashMap<DetectedAgent, AgentState>> {
+fn read_states(reader: impl Read, agents: &[DetectedAgent]) -> Result<HashMap<DetectedAgent, Listed>> {
     let listed: Vec<ListedSession> = serde_json::from_reader(reader)?;
-    let by_pid: HashMap<_, _> = listed
+    let mut by_pid: HashMap<_, _> = listed
         .into_iter()
         .filter_map(|session| {
-            let state = match session.status.as_deref()? {
-                "busy" => AgentState::Working,
-                "waiting" => AgentState::Waiting,
-                "idle" => AgentState::Idle,
-                _ => return None,
+            // Claude reports an idle session with background shells as busy.
+            let state = match session.status.as_deref() {
+                Some("busy") => Some(AgentState::Working),
+                Some("waiting") => Some(AgentState::Waiting),
+                Some("idle") => Some(AgentState::Idle),
+                _ => None,
             };
-            Some((session.pid?, state))
+            let conversation = session.session_id.filter(|id| {
+                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            });
+            Some((session.pid?, Listed { state, conversation }))
         })
         .collect();
     Ok(agents
         .iter()
-        .filter_map(|agent| Some((*agent, *by_pid.get(&agent.pid)?)))
+        .filter_map(|agent| Some((*agent, by_pid.remove(&agent.pid)?)))
         .collect())
+}
+
+/// A footer item such as "1 shell" or "2 shells".
+fn is_shell_count(item: &str) -> bool {
+    item.split_once(' ').is_some_and(|(count, noun)| {
+        !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()) && matches!(noun, "shell" | "shells")
+    })
 }
 
 pub fn screen_state(screen: &vt100::Screen) -> Option<AgentState> {
@@ -244,7 +278,12 @@ pub fn screen_state(screen: &vt100::Screen) -> Option<AgentState> {
             || line.starts_with("Would you like to proceed?")
             || line.contains("trust this folder");
         if index < 8 {
-            working |= line.ends_with("esc to interrupt") || line.ends_with("esc to interrupt)");
+            // Newer footers add items after this one, such as "2 shells · ↓ to manage".
+            // Claude counts background shells as busy too, since it continues when they finish.
+            working |= line
+                .split(" · ")
+                .map(|item| item.trim_end_matches(')'))
+                .any(|item| item.ends_with("esc to interrupt") || is_shell_count(item));
             footer |= line.ends_with("? for shortcuts") || line.contains("(shift+tab to cycle)");
             selector |= line.contains("Enter to select") && line.contains("Esc to cancel");
         }
@@ -266,6 +305,7 @@ pub fn screen_state(screen: &vt100::Screen) -> Option<AgentState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::CLAUDE_CODE;
 
     #[test]
     fn completion_waits_for_acknowledgement() {
@@ -314,7 +354,7 @@ mod tests {
         let states = read_states(
             br#"[
                 {"pid":47,"status":"waiting","waitingFor":"permission prompt"},
-                {"pid":48,"status":"busy"},
+                {"pid":48,"status":"busy","sessionId":"0c4e-11"},
                 {"pid":49,"status":"idle"},
                 {"pid":50,"status":"unknown"},
                 {"pid":51,"status":"idle"},
@@ -324,15 +364,18 @@ mod tests {
             &agents,
         )
         .unwrap();
-        assert_eq!(states.len(), 3);
-        assert_eq!(states.get(&agents[0]), Some(&AgentState::Waiting));
-        assert_eq!(states.get(&agents[1]), Some(&AgentState::Working));
-        assert_eq!(states.get(&agents[2]), Some(&AgentState::Idle));
+        let state = |agent| states.get(agent).and_then(|listed: &Listed| listed.state);
+        assert_eq!(states.len(), 4);
+        assert_eq!(state(&agents[0]), Some(AgentState::Waiting));
+        assert_eq!(state(&agents[1]), Some(AgentState::Working));
+        assert_eq!(state(&agents[2]), Some(AgentState::Idle));
+        assert_eq!(state(&agents[3]), None);
         let replaced = DetectedAgent {
             start_time: 2,
             ..agents[0]
         };
         assert_eq!(states.get(&replaced), None);
+        assert_eq!(states[&agents[1]].conversation.as_deref(), Some("0c4e-11"));
         assert!(read_states(b"invalid".as_slice(), &agents).is_err());
     }
 
@@ -362,6 +405,16 @@ mod tests {
             (
                 "──────────\r\n❯ text in the composer\r\n──────────",
                 Some(AgentState::Idle),
+            ),
+            (
+                "* Unfurling… (15m 6s · ↓ 77.5k tokens)\r\n──────────\r\n❯\r\n──────────\r\n\
+                  ⏵⏵ auto mode on · 2 shells · esc to interrupt · ↓ to manage",
+                Some(AgentState::Working),
+            ),
+            (
+                "✻ Cogitated for 1m 1s · done 8:53 · 1 shell still running\r\n──────────\r\n❯\r\n──────────\r\n\
+                  ⏵⏵ auto mode on · 1 shell · ↓ to manage",
+                Some(AgentState::Working),
             ),
             ("Installing dependencies…", None),
         ];

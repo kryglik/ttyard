@@ -3,11 +3,12 @@ use crate::{
     claude::StatusMonitor,
     ipc::{self, Listener, Stream},
     protocol::{self, Connection, Endpoint, Input, Launch, Reply, Request},
+    saved::{self, SavedSession},
     session::{Session, View},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs::{self, TryLockError},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -38,6 +39,10 @@ pub fn run() -> Result<()> {
         Err(TryLockError::Error(err)) => return Err(err).context("lock the session server"),
     }
 
+    // Sessions of a server that stopped without closing them can be restored.
+    if let Err(err) = saved::rotate() {
+        eprintln!("keep the sessions of the last server: {err:#}");
+    }
     let (mut listener, address) = Listener::bind(&dir).context("open local session socket")?;
     let endpoint = Endpoint {
         address,
@@ -77,6 +82,8 @@ pub fn run() -> Result<()> {
     watcher.thread().unpark();
     let _ = watcher.join();
     result?;
+    // A clean stop leaves no running sessions to restore.
+    let _ = saved::write_live(&[]);
     fs::remove_file(path)?;
     Ok(())
 }
@@ -144,6 +151,10 @@ impl Server {
                 session.report(state);
                 conn.send(&Reply::Ok)
             }
+            Request::Mark { name, marked } => {
+                self.find(&name)?.set_marked(marked);
+                conn.send(&Reply::Ok)
+            }
             Request::Stop => {
                 let sessions = self.sessions.lock().unwrap();
                 ensure!(
@@ -191,6 +202,7 @@ impl Server {
     fn watch_processes(&self, state_dir: &Path) {
         let mut processes = AgentProcesses::default();
         let mut claude = StatusMonitor::default();
+        let mut saved_sessions = Vec::new();
         while !self.stopping.load(Ordering::Acquire) {
             let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
             let running: Vec<_> = sessions
@@ -202,16 +214,20 @@ impl Server {
                 .collect();
             let roots: Vec<_> = running.iter().map(|(_, pid)| *pid).collect();
             let agents = processes.detect(&roots);
+            processes.keep_commands(&agents.values().copied().collect::<Vec<_>>());
             // Sessions started with `yd claude` report their state through hooks, so skip them.
             let unhooked: Vec<_> = running
                 .iter()
-                .filter_map(|(session, pid)| Some((*session, *pid, *agents.get(pid)?)))
-                .filter(|(session, _, agent)| agent.name == CLAUDE_CODE && !session.reports_status())
+                .filter_map(|(session, pid)| Some((*session, *agents.get(pid)?)))
+                .filter(|(session, agent)| agent.name == CLAUDE_CODE && !session.reports_status())
                 .collect();
-            let queried: HashMap<u32, DetectedAgent> =
-                unhooked.iter().map(|(_, pid, agent)| (*pid, *agent)).collect();
-            let last_output = unhooked.iter().filter_map(|(session, _, _)| session.last_output()).max();
+            let queried: Vec<(DetectedAgent, Option<String>)> = unhooked
+                .iter()
+                .map(|(_, agent)| (*agent, claude_config_dir(&mut processes, *agent)))
+                .collect();
+            let last_output = unhooked.iter().filter_map(|(session, _)| session.last_output()).max();
             claude.update(&queried, last_output, state_dir);
+            let mut snapshot = Vec::new();
             for (session, pid) in running {
                 let agent = agents.get(&pid).copied();
                 session.detect(
@@ -219,8 +235,42 @@ impl Server {
                     agent.and_then(|agent| claude.state(agent)),
                 );
                 session.refresh_location(processes.cwd(pid));
+                snapshot.extend(saved_session(session, pid, agent, &mut processes, &claude));
+            }
+            if snapshot != saved_sessions {
+                match saved::write_live(&snapshot) {
+                    Ok(()) => saved_sessions = snapshot,
+                    Err(err) => eprintln!("remember sessions: {err:#}"),
+                }
             }
             thread::park_timeout(Duration::from_millis(650));
         }
     }
+}
+
+/// Without its own `CLAUDE_CONFIG_DIR`, a Claude process uses the one the server would pass on.
+fn claude_config_dir(processes: &mut AgentProcesses, agent: DetectedAgent) -> Option<String> {
+    match processes.command(agent) {
+        Some(command) => command.claude_config_dir.clone(),
+        None => std::env::var("CLAUDE_CONFIG_DIR").ok(),
+    }
+}
+
+/// How to start a session again: its own program, and the agent the user started inside it.
+fn saved_session(
+    session: &Session,
+    root: u32,
+    agent: Option<DetectedAgent>,
+    processes: &mut AgentProcesses,
+    claude: &StatusMonitor,
+) -> Option<SavedSession> {
+    let conversation = agent.and_then(|agent| claude.conversation(agent));
+    let Some(agent) = agent.filter(|agent| agent.pid != root) else {
+        return session.saved(None, conversation);
+    };
+    let is_claude = agent.name == CLAUDE_CODE;
+    let typed = processes.command(agent).and_then(|command| {
+        saved::typed_command(&command.argv, is_claude, command.claude_config_dir.as_deref(), conversation)
+    });
+    session.saved(typed, None)
 }
