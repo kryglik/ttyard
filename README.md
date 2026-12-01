@@ -32,6 +32,8 @@ The left sidebar shows sessions and agent status. In the dashboard, press **Ctrl
 
 Press **M** to mark the selected session as one to come back to. The sidebar shows **MARKED** until you open the session.
 
+Press **S** in the sidebar to switch its style: Classic, Clear hierarchy, Status rail, Cards, Compact rows, or Divider lines. TTYard remembers the last style you picked.
+
 Auto-named sessions use the current folder name as their sidebar label. The current Git branch appears beneath the title in a checkout.
 
 Click a session in the sidebar to switch to it. Use the mouse wheel over the sidebar to scroll the session list, or over an attached terminal to scroll its history. Programs that enable mouse tracking receive mouse input in the active pane when it is managed by the updated background server. Hold **Shift** while dragging to select text with your terminal, as in Windows Terminal or Konsole. Programs that copy text themselves, such as Claude Code's `/copy`, reach your terminal's clipboard through the open window. [Windows Terminal selection](https://learn.microsoft.com/en-us/windows/terminal/selection)

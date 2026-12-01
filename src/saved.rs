@@ -96,6 +96,19 @@ fn write(path: &Path, sessions: &[SavedSession]) -> Result<()> {
     Ok(())
 }
 
+/// A small file for a setting the user picks in the dashboard.
+pub fn preference_path(name: &str) -> Result<PathBuf> {
+    Ok(dir()?.join(name))
+}
+
+pub fn write_preference(name: &str, value: &str) -> Result<()> {
+    let path = preference_path(name)?;
+    protocol::create_state_dir(path.parent().context("preferences need a folder")?)?;
+    let mut file = protocol::private_file().write(true).truncate(true).open(&path)?;
+    file.write_all(value.as_bytes())?;
+    Ok(())
+}
+
 fn live_path() -> Result<PathBuf> {
     Ok(dir()?.join("sessions.json"))
 }

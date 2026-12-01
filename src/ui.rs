@@ -1,4 +1,5 @@
 mod mouse;
+mod style;
 mod view;
 
 use crate::{
@@ -189,6 +190,7 @@ struct Dashboard {
     notice: Option<String>,
     /// Sessions that the last server left running, for `R` to start again.
     restorable: usize,
+    style: style::SidebarStyle,
 }
 
 impl Dashboard {
@@ -200,6 +202,7 @@ impl Dashboard {
             preview: None,
             notice: None,
             restorable: 0,
+            style: style::SidebarStyle::load(),
         };
         dashboard.count_restorable();
         dashboard.refresh()?;
@@ -266,7 +269,7 @@ impl Dashboard {
         self.pane = Some(next);
         self.preview = None;
         self.selection.select(Some(index));
-        let first = view::Layout::new(area).map_or(index, |layout| layout.scroll_limit(&self.sessions[..=index]));
+        let first = view::Layout::new(area, self.style).map_or(index, |layout| layout.scroll_limit(&self.sessions[..=index]));
         let offset = self.selection.offset().clamp(first, index);
         *self.selection.offset_mut() = offset;
         self.notice = None;
@@ -321,6 +324,13 @@ impl Dashboard {
                     }
                 }
             }
+            KeyCode::Char('s' | 'S') => {
+                self.style = self.style.next();
+                self.notice = Some(match self.style.save() {
+                    Ok(()) => format!("Sidebar style: {}. Press S for the next one.", self.style.name()),
+                    Err(err) => format!("Sidebar style: {}, not saved: {err:#}", self.style.name()),
+                });
+            }
             KeyCode::Char('r' | 'R') if self.restorable > 0 => {
                 let result = restore();
                 self.notice = Some(match &result {
@@ -356,7 +366,7 @@ impl Dashboard {
     }
 
     fn mouse_input(&mut self, event: MouseEvent, area: Rect) -> (Input, bool) {
-        let Some(layout) = view::Layout::new(area) else {
+        let Some(layout) = view::Layout::new(area, self.style) else {
             return (Input::default(), false);
         };
         if let Some(pane) = &mut self.pane

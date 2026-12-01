@@ -1,4 +1,4 @@
-use super::Dashboard;
+use super::{Dashboard, style::SidebarStyle};
 use crate::{
     agents::CLAUDE_CODE,
     protocol::{SessionInfo, Size},
@@ -23,16 +23,25 @@ const WAITING: Color = Color::Rgb(255, 216, 136);
 const DONE: Color = Color::Rgb(155, 226, 177);
 const ERROR: Color = Color::Rgb(255, 155, 155);
 const MARKED: Color = Color::Rgb(240, 150, 230);
+const MARKED_INK: Color = Color::Rgb(42, 21, 48);
+// For the newer sidebar styles: dimmer text levels, gap rules, and card backgrounds.
+const DIM: Color = Color::Rgb(132, 138, 148);
+const FAINT: Color = Color::Rgb(90, 96, 106);
+const RULE: Color = Color::Rgb(46, 50, 57);
+const CARD: Color = Color::Rgb(32, 35, 41);
+const CARD_SELECTED: Color = Color::Rgb(50, 59, 72);
+const CARD_OPEN: Color = Color::Rgb(40, 48, 60);
 const SESSION_GAP: u16 = 1;
 
 pub(super) struct Layout {
     pub sidebar: Rect,
     pub pane: Rect,
     footer: Rect,
+    style: SidebarStyle,
 }
 
 impl Layout {
-    pub fn new(area: Rect) -> Option<Self> {
+    pub fn new(area: Rect, style: SidebarStyle) -> Option<Self> {
         if area.width < 34 || area.height < 6 {
             return None;
         }
@@ -42,6 +51,7 @@ impl Layout {
             sidebar: Rect::new(area.x, area.y, left, height),
             pane: Rect::new(area.x + left, area.y, area.width - left, height),
             footer: Rect::new(area.x, area.y + height, area.width, 1),
+            style,
         })
     }
 
@@ -54,7 +64,7 @@ impl Layout {
         let capacity = u32::from(self.session_rows().height);
         let mut used = 0;
         sessions.take_while(|session| {
-            let end = used + u32::from(session_height(session));
+            let end = used + u32::from(session_height(session, self.style));
             used = end + u32::from(SESSION_GAP);
             end <= capacity
         }).count()
@@ -76,7 +86,7 @@ impl Layout {
         let visible = self.visible_sessions(sessions, offset);
         let mut row = position.y - rows.y;
         for (index, session) in sessions.iter().enumerate().skip(offset).take(visible) {
-            let height = session_height(session);
+            let height = session_height(session, self.style);
             if row < height {
                 return Some(index);
             }
@@ -87,7 +97,7 @@ impl Layout {
 }
 
 pub(super) fn pane_size(area: Rect) -> Size {
-    Layout::new(area).map_or_else(Size::default, |layout| {
+    Layout::new(area, SidebarStyle::default()).map_or_else(Size::default, |layout| {
         Size {
             cols: NonZeroU16::new(layout.pane.width).unwrap(),
             rows: NonZeroU16::new(layout.pane.height).unwrap(),
@@ -97,7 +107,7 @@ pub(super) fn pane_size(area: Rect) -> Size {
 }
 
 pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_attach: bool) {
-    let Some(layout) = Layout::new(frame.area()) else {
+    let Some(layout) = Layout::new(frame.area(), dashboard.style) else {
         frame.render_widget(Paragraph::new("Resize the terminal."), frame.area());
         return;
     };
@@ -130,9 +140,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
         (true, false, true) => " Ctrl+G Sidebar    Shift+Page Up/Down Scroll".into(),
         (true, false, false) => " Ctrl+G Sidebar".into(),
         (false, _, _) => [
-            format!(" ↑/↓ Preview  Enter Open  N Shell  C Claude  M Mark{restore}  X Clean  Q Quit"),
-            format!(" ↑/↓ Preview  Enter Open  N Shell  C Claude  M Mark{restore}  Q Quit"),
-            format!(" ↑↓ Preview  ↵ Open  N New  M Mark{restore}  Q Quit"),
+            format!(" ↑/↓ Preview  Enter Open  N Shell  C Claude  M Mark{restore}  S Style  X Clean  Q Quit"),
+            format!(" ↑/↓ Preview  Enter Open  N Shell  C Claude  M Mark{restore}  S Style  Q Quit"),
+            format!(" ↑↓ Preview  ↵ Open  N New  M Mark{restore}  S Style  Q Quit"),
             " ↑↓ Preview  ↵ Open  N New  Q Quit".to_string(),
         ]
         .into_iter()
@@ -176,17 +186,31 @@ fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboar
         offset = offset.clamp(first, index);
     }
     let visible = layout.visible_sessions(sessions, offset);
+    let style = layout.style;
+    // The rail marks each session itself, so it needs no selection arrow.
+    let (symbol, spacing) = match style {
+        SidebarStyle::Rail => ("", HighlightSpacing::Never),
+        _ => ("› ", HighlightSpacing::Always),
+    };
+    let width = layout.session_rows().width.saturating_sub(symbol.chars().count() as u16);
+    let gap = match style {
+        SidebarStyle::Dividers => {
+            Line::styled("─".repeat(usize::from(width.saturating_sub(1))), Style::new().fg(RULE))
+        }
+        _ => Line::default(),
+    };
     let mut entries = Vec::new();
     for session in &sessions[offset..offset + visible] {
         if !entries.is_empty() {
-            entries.push(ListItem::new(vec![Line::default(); usize::from(SESSION_GAP)]));
+            entries.push(ListItem::new(vec![gap.clone(); usize::from(SESSION_GAP)]));
         }
-        entries.push(session_item(session, active == Some(session.name.as_str())));
+        entries.push(session_item(session, active == Some(session.name.as_str()), style, width));
     }
+    let selected_background = if style == SidebarStyle::Cards { CARD_SELECTED } else { SELECTED };
     let list = List::new(entries)
-        .highlight_symbol("› ")
-        .highlight_spacing(HighlightSpacing::Always)
-        .highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD))
+        .highlight_symbol(symbol)
+        .highlight_spacing(spacing)
+        .highlight_style(Style::new().bg(selected_background).add_modifier(Modifier::BOLD))
         .style(Style::new().fg(SECONDARY));
     // The rendered list alternates session entries and blank separators.
     let mut state = ListState::default().with_selected(selected.map(|index| 2 * (index - offset)));
@@ -194,11 +218,33 @@ fn draw_sidebar(frame: &mut Frame<'_>, layout: &Layout, dashboard: &mut Dashboar
     *dashboard.selection.offset_mut() = offset;
 }
 
-fn session_height(session: &SessionInfo) -> u16 {
-    2 + u16::from(session.git_branch.is_some())
+fn session_height(session: &SessionInfo, style: SidebarStyle) -> u16 {
+    match style {
+        SidebarStyle::Compact => 2,
+        _ => 2 + u16::from(session.git_branch.is_some()),
+    }
 }
 
-fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
+/// `width` is the room for text, after the selection arrow.
+fn session_item(session: &SessionInfo, active: bool, style: SidebarStyle, width: u16) -> ListItem<'_> {
+    let title = session.directory_name.as_deref().unwrap_or(&session.name);
+    let lines = match style {
+        SidebarStyle::Classic => classic_lines(session, title),
+        SidebarStyle::Compact => compact_lines(session, title, usize::from(width)),
+        SidebarStyle::Rail => clear_lines(session, title, true),
+        SidebarStyle::Hierarchy | SidebarStyle::Cards | SidebarStyle::Dividers => clear_lines(session, title, false),
+    };
+    let mut item = Style::new();
+    if style == SidebarStyle::Cards {
+        item = item.bg(CARD);
+    }
+    if active {
+        item = item.bg(if style == SidebarStyle::Cards { CARD_OPEN } else { ATTACHED }).add_modifier(Modifier::BOLD);
+    }
+    ListItem::new(lines).style(item)
+}
+
+fn classic_lines<'a>(session: &'a SessionInfo, title: &'a str) -> Vec<Line<'a>> {
     let status = session.status.as_str();
     let label = match status {
         "Waiting for you" => "Waiting",
@@ -228,19 +274,117 @@ fn session_item(session: &SessionInfo, active: bool) -> ListItem<'_> {
         let mark = Span::styled("MARKED", Style::new().fg(MARKED).add_modifier(Modifier::BOLD));
         details.splice(0..0, [mark, Span::styled(" · ", Style::new().fg(SECONDARY))]);
     }
-    let title = session.directory_name.as_deref().unwrap_or(&session.name);
-    let mut lines = Vec::with_capacity(usize::from(session_height(session)));
-    lines.push(Line::styled(title, Style::new().fg(TEXT)));
+    let mut lines = vec![Line::styled(title, Style::new().fg(TEXT))];
     if let Some(branch) = &session.git_branch {
         lines.push(Line::styled(branch, Style::new().fg(SECONDARY)));
     }
     lines.push(Line::from(details));
-    let item = ListItem::new(lines);
-    if active {
-        item.style(Style::new().bg(ATTACHED).add_modifier(Modifier::BOLD))
-    } else {
-        item
+    lines
+}
+
+/// Bold title, dim branch, and the status first. Statuses that need no attention fade back.
+fn clear_lines<'a>(session: &'a SessionInfo, title: &'a str, rail: bool) -> Vec<Line<'a>> {
+    let look = Look::of(session);
+    let edge = |mut spans: Vec<Span<'a>>| {
+        if rail {
+            spans.insert(0, Span::styled("▎ ", Style::new().fg(look.rail)));
+        }
+        Line::from(spans)
+    };
+    let mut lines = vec![edge(vec![Span::styled(title, Style::new().fg(TEXT).add_modifier(Modifier::BOLD))])];
+    if let Some(branch) = &session.git_branch {
+        lines.push(edge(vec![Span::styled(branch.as_str(), Style::new().fg(DIM))]));
     }
+    let mut details = Vec::new();
+    if session.marked {
+        details.push(Span::styled(" MARKED ", Style::new().fg(MARKED_INK).bg(MARKED).add_modifier(Modifier::BOLD)));
+        details.push(Span::raw(" "));
+    }
+    details.push(Span::styled(look.label, look.style()));
+    if let Some(agent) = agent_label(session) {
+        details.push(Span::styled(" · ", Style::new().fg(FAINT)));
+        details.push(Span::styled(agent, Style::new().fg(DIM)));
+    }
+    lines.push(edge(details));
+    lines
+}
+
+/// The title with its status at the right edge, then the branch and agent on one dim line.
+fn compact_lines<'a>(session: &'a SessionInfo, title: &'a str, width: usize) -> Vec<Line<'a>> {
+    // Keep the status off the sidebar's border.
+    let width = width.saturating_sub(1);
+    let look = Look::of(session);
+    let label = look.label.to_uppercase();
+    let mut first = Vec::new();
+    if session.marked {
+        first.push(Span::styled("● ", Style::new().fg(MARKED)));
+    }
+    let used: usize = first.iter().map(|span| span.content.chars().count()).sum();
+    let room = width.saturating_sub(used + label.chars().count() + 1);
+    let title = fit(title, room);
+    let gap = room.saturating_sub(title.chars().count()) + 1;
+    first.push(Span::styled(title, Style::new().fg(TEXT).add_modifier(Modifier::BOLD)));
+    first.push(Span::raw(" ".repeat(gap)));
+    first.push(Span::styled(label, look.style()));
+    let details = [session.git_branch.as_deref(), agent_label(session)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let details = if details.is_empty() { "shell".to_string() } else { details };
+    vec![Line::from(first), Line::styled(fit(&details, width), Style::new().fg(DIM))]
+}
+
+/// How a status reads in the newer styles.
+struct Look<'a> {
+    label: &'a str,
+    color: Color,
+    rail: Color,
+    needs_attention: bool,
+}
+
+impl<'a> Look<'a> {
+    fn of(session: &'a SessionInfo) -> Self {
+        let (label, color, needs_attention) = match session.status.as_str() {
+            _ if session.exited => ("Exited", FAINT, false),
+            "Working" => ("Working", ACCENT, true),
+            "Output" => ("Output", ACCENT, true),
+            "Waiting for you" => ("Waiting", WAITING, true),
+            "Done" => ("Done", DONE, true),
+            "Error" => ("Error", ERROR, true),
+            status => (status, DIM, false),
+        };
+        let rail = match (session.exited, needs_attention) {
+            (true, _) => RULE,
+            (false, true) => color,
+            (false, false) => FAINT,
+        };
+        Self { label, color, rail, needs_attention }
+    }
+
+    fn style(&self) -> Style {
+        let style = Style::new().fg(self.color);
+        if self.needs_attention { style.add_modifier(Modifier::BOLD) } else { style }
+    }
+}
+
+fn agent_label(session: &SessionInfo) -> Option<&str> {
+    match session.agent.as_deref()? {
+        CLAUDE_CODE => Some("Claude"),
+        agent => Some(agent),
+    }
+}
+
+/// Shortens text to `width` characters, ending with an ellipsis when it had to cut.
+fn fit(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut short: String = text.chars().take(width.saturating_sub(1)).collect();
+    if width > 0 {
+        short.push('…');
+    }
+    short
 }
 
 fn draw_screen(frame: &mut Frame<'_>, area: Rect, screen: &vt100::Screen, show_cursor: bool) {
@@ -336,7 +480,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
         terminal
             .draw(|frame| {
-                frame.render_widget(List::new([session_item(&session, false)]), frame.area());
+                frame.render_widget(List::new([session_item(&session, false, SidebarStyle::Classic, 20)]), frame.area());
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -350,7 +494,7 @@ mod tests {
         let marked = SessionInfo { marked: true, ..session };
         let mut terminal = Terminal::new(TestBackend::new(30, 3)).unwrap();
         terminal
-            .draw(|frame| frame.render_widget(List::new([session_item(&marked, false)]), frame.area()))
+            .draw(|frame| frame.render_widget(List::new([session_item(&marked, false, SidebarStyle::Classic, 30)]), frame.area()))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let row = (0..30).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
@@ -360,7 +504,7 @@ mod tests {
 
     #[test]
     fn sidebar_clicks_match_the_scrolled_session_rows() {
-        let layout = Layout::new(Rect::new(0, 0, 80, 10)).unwrap();
+        let layout = Layout::new(Rect::new(0, 0, 80, 10), SidebarStyle::Classic).unwrap();
         let sessions: Vec<_> = (0..4).map(|index| SessionInfo {
             name: format!("shell-{index}"),
             directory_name: None,
@@ -384,7 +528,7 @@ mod tests {
         assert_eq!(layout.session_at(Position::new(30, 6), &sessions, offset), None);
         assert_eq!(layout.session_at(Position::new(3, 8), &sessions, offset), None);
 
-        let short = Layout::new(Rect::new(0, 0, 80, 6)).unwrap();
+        let short = Layout::new(Rect::new(0, 0, 80, 6), SidebarStyle::Classic).unwrap();
         assert_eq!(short.visible_sessions(&sessions, offset), 1);
 
         let mut dashboard = Dashboard {
@@ -394,6 +538,7 @@ mod tests {
             preview: None,
             notice: None,
             restorable: 0,
+            style: SidebarStyle::Classic,
         };
         *dashboard.selection.offset_mut() = offset;
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
@@ -408,5 +553,108 @@ mod tests {
         terminal.draw(|frame| draw_sidebar(frame, &layout, &mut dashboard)).unwrap();
         assert_eq!(dashboard.selection.offset(), 2);
         assert_eq!(terminal.backend().buffer()[(0, 5)].symbol(), "›");
+    }
+
+    fn draw_styled(style: SidebarStyle, sessions: Vec<SessionInfo>, selected: usize) -> Vec<Vec<(String, Color, Color)>> {
+        let area = Rect::new(0, 0, 90, 14);
+        let layout = Layout::new(area, style).unwrap();
+        let mut dashboard = Dashboard {
+            sessions,
+            selection: ListState::default().with_selected(Some(selected)),
+            pane: None,
+            preview: None,
+            notice: None,
+            restorable: 0,
+            style,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| draw_sidebar(frame, &layout, &mut dashboard)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..area.height)
+            .map(|y| {
+                (0..layout.sidebar.width - 1)
+                    .map(|x| {
+                        let cell = &buffer[(x, y)];
+                        (cell.symbol().to_string(), cell.fg, cell.bg)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn text(row: &[(String, Color, Color)]) -> String {
+        row.iter().map(|(symbol, _, _)| symbol.as_str()).collect::<String>().trim_end().to_string()
+    }
+
+    fn example_sessions() -> Vec<SessionInfo> {
+        let session = |name: &str, branch: Option<&str>, status: &str, marked| SessionInfo {
+            name: name.to_string(),
+            directory_name: None,
+            git_branch: branch.map(str::to_string),
+            agent: Some(CLAUDE_CODE.to_string()),
+            status: status.to_string(),
+            attached: false,
+            exited: false,
+            marked,
+        };
+        vec![
+            session("billing-service", Some("main"), "Waiting for you", false),
+            session("infra", None, "Idle", true),
+        ]
+    }
+
+    #[test]
+    fn newer_styles_put_the_status_first_and_dim_quiet_sessions() {
+        let rows = draw_styled(SidebarStyle::Hierarchy, example_sessions(), 0);
+        assert_eq!(text(&rows[2]), "› billing-service");
+        assert_eq!(text(&rows[3]), "  main");
+        assert_eq!(text(&rows[4]), "  Waiting · Claude");
+        assert_eq!(rows[3][2].1, DIM);
+        assert_eq!(rows[4][2].1, WAITING);
+        assert_eq!(text(&rows[7]), "   MARKED  Idle · Claude");
+        assert_eq!(rows[7][3].2, MARKED);
+        assert_eq!(rows[7][11].1, DIM);
+    }
+
+    #[test]
+    fn the_rail_runs_down_each_session_in_its_status_color() {
+        let rows = draw_styled(SidebarStyle::Rail, example_sessions(), 1);
+        for row in &rows[2..5] {
+            assert_eq!((row[0].0.as_str(), row[0].1), ("▎", WAITING));
+        }
+        assert_eq!(text(&rows[5]), "");
+        assert_eq!(text(&rows[6]), "▎ infra");
+        assert_eq!(rows[6][0].1, FAINT);
+        assert_eq!(rows[6][0].2, SELECTED);
+    }
+
+    #[test]
+    fn cards_and_dividers_set_sessions_apart() {
+        let cards = draw_styled(SidebarStyle::Cards, example_sessions(), 1);
+        assert_eq!(cards[2][5].2, CARD);
+        assert_eq!(cards[5][5].2, BACKGROUND);
+        assert_eq!(cards[6][5].2, CARD_SELECTED);
+
+        let dividers = draw_styled(SidebarStyle::Dividers, example_sessions(), 0);
+        assert_eq!(dividers[5][2].0, "─");
+        assert_eq!(dividers[5][2].1, RULE);
+    }
+
+    #[test]
+    fn compact_rows_show_the_status_at_the_right_edge() {
+        let rows = draw_styled(SidebarStyle::Compact, example_sessions(), 0);
+        let width = rows[2].len();
+        assert_eq!(text(&rows[2]), format!("› billing-service{}WAITING", " ".repeat(width - 2 - 15 - 7 - 1)));
+        assert_eq!(text(&rows[3]), "  main · Claude");
+        assert_eq!(text(&rows[4]), "");
+        assert!(text(&rows[5]).starts_with("  ● infra"));
+        assert!(text(&rows[5]).ends_with("IDLE"));
+
+        let layout = Layout::new(Rect::new(0, 0, 90, 14), SidebarStyle::Compact).unwrap();
+        let sessions = example_sessions();
+        assert_eq!(layout.session_at(Position::new(3, 3), &sessions, 0), Some(0));
+        assert_eq!(layout.session_at(Position::new(3, 4), &sessions, 0), None);
+        assert_eq!(layout.session_at(Position::new(3, 5), &sessions, 0), Some(1));
+        assert_eq!(layout.session_at(Position::new(3, 7), &sessions, 0), None);
     }
 }
