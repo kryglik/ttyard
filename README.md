@@ -32,7 +32,7 @@ The left sidebar shows sessions and agent status. In the dashboard, press **Ctrl
 
 Press **M** to mark the selected session as one to come back to. The sidebar shows **MARKED** until you open the session.
 
-Press **S** in the sidebar to switch its style: Classic, Clear hierarchy, Status rail, Cards, Compact rows, or Divider lines. TTYard remembers the last style you picked.
+Press **S** in the sidebar to change how it looks. The menu sets the design and the colors separately, and the sidebar shows each choice as you move through the lists. Use **↑** and **↓** to choose, **←** and **→** to switch between designs and colors, **Enter** to keep the choice, or **Esc** to go back to the previous look. You can also click an entry. There are ten designs, from Classic to Boxes and One line, and eight color palettes, including Paper for light terminals and Terminal, which uses your terminal's own colors. TTYard remembers your choice.
 
 Auto-named sessions use the current folder name as their sidebar label. The current Git branch appears beneath the title in a checkout.
 
