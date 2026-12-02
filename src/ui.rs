@@ -1,5 +1,5 @@
+mod appearance;
 mod mouse;
-mod style;
 mod view;
 
 use crate::{
@@ -190,7 +190,9 @@ struct Dashboard {
     notice: Option<String>,
     /// Sessions that the last server left running, for `R` to start again.
     restorable: usize,
-    style: style::SidebarStyle,
+    appearance: appearance::Appearance,
+    /// The open appearance menu, which previews each choice on the sidebar.
+    menu: Option<appearance::Menu>,
 }
 
 impl Dashboard {
@@ -202,7 +204,8 @@ impl Dashboard {
             preview: None,
             notice: None,
             restorable: 0,
-            style: style::SidebarStyle::load(),
+            appearance: appearance::Appearance::load(),
+            menu: None,
         };
         dashboard.count_restorable();
         dashboard.refresh()?;
@@ -269,7 +272,8 @@ impl Dashboard {
         self.pane = Some(next);
         self.preview = None;
         self.selection.select(Some(index));
-        let first = view::Layout::new(area, self.style).map_or(index, |layout| layout.scroll_limit(&self.sessions[..=index]));
+        let first = view::Layout::new(area, self.appearance.design)
+            .map_or(index, |layout| layout.scroll_limit(&self.sessions[..=index]));
         let offset = self.selection.offset().clamp(first, index);
         *self.selection.offset_mut() = offset;
         self.notice = None;
@@ -296,6 +300,14 @@ impl Dashboard {
     }
 
     fn menu_key(&mut self, key: KeyEvent, area: Rect) -> bool {
+        if let Some(menu) = &mut self.menu {
+            match menu.key(key, &mut self.appearance) {
+                appearance::MenuResult::Open => {}
+                appearance::MenuResult::Keep => self.close_menu(true),
+                appearance::MenuResult::Cancel => self.close_menu(false),
+            }
+            return false;
+        }
         let index = self.selection.selected().unwrap_or_default();
         let last = self.sessions.len().saturating_sub(1);
         match key.code {
@@ -325,11 +337,8 @@ impl Dashboard {
                 }
             }
             KeyCode::Char('s' | 'S') => {
-                self.style = self.style.next();
-                self.notice = Some(match self.style.save() {
-                    Ok(()) => format!("Sidebar style: {}. Press S for the next one.", self.style.name()),
-                    Err(err) => format!("Sidebar style: {}, not saved: {err:#}", self.style.name()),
-                });
+                self.menu = Some(appearance::Menu::new(self.appearance));
+                self.notice = None;
             }
             KeyCode::Char('r' | 'R') if self.restorable > 0 => {
                 let result = restore();
@@ -357,6 +366,20 @@ impl Dashboard {
         false
     }
 
+    /// Closes the appearance menu, saving the choice or going back to the one before.
+    fn close_menu(&mut self, keep: bool) {
+        self.menu = None;
+        if !keep {
+            return;
+        }
+        let design = self.appearance.design.name();
+        let colors = self.appearance.palette().name;
+        self.notice = Some(match self.appearance.save() {
+            Ok(()) => format!("Look: {design} design, {colors} colors."),
+            Err(err) => format!("Look: {design}, {colors}, not saved: {err:#}"),
+        });
+    }
+
     fn open_selected(&mut self, index: usize, area: Rect) {
         if let Some(name) = self.sessions.get(index).map(|session| session.name.clone())
             && let Err(err) = self.open(&name, area)
@@ -366,9 +389,23 @@ impl Dashboard {
     }
 
     fn mouse_input(&mut self, event: MouseEvent, area: Rect) -> (Input, bool) {
-        let Some(layout) = view::Layout::new(area, self.style) else {
+        let Some(layout) = view::Layout::new(area, self.appearance.design) else {
             return (Input::default(), false);
         };
+        if let Some(menu) = &mut self.menu {
+            // A click picks an entry, and a click outside the menu keeps the choice and closes it.
+            if let MouseEventKind::Down(MouseButton::Left) = event.kind {
+                let menu_layout = layout.menu();
+                let position = Position::new(event.column, event.row);
+                if let Some((column, index)) = menu_layout.entry_at(position) {
+                    menu.choose(column, index, &mut self.appearance);
+                } else if !menu_layout.area.contains(position) {
+                    self.close_menu(true);
+                }
+                return (Input::default(), true);
+            }
+            return (Input::default(), false);
+        }
         if let Some(pane) = &mut self.pane
             && let Some(input) = pane.mouse.input(event, layout.pane, pane.size, &pane.frame)
         {
