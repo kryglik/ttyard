@@ -1,7 +1,8 @@
 use std::{
     fs,
     path::PathBuf,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::{PoisonError, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -10,6 +11,33 @@ use std::{
     io::{Read, Write},
     sync::{Arc, Mutex},
 };
+
+/// Starting a program forks this process, and until the child runs its program, it holds a copy of
+/// every file this process has open. Linux refuses to run a program that any process has open for
+/// writing ("Text file busy"), so a test that writes a program would make another test's start
+/// fail now and then. Tests therefore start programs (shared) and write them (exclusive) in turns.
+static STARTING: RwLock<()> = RwLock::new(());
+
+/// Starts a program while no test is writing one.
+fn start<T>(spawn: impl FnOnce() -> T) -> T {
+    let _no_writer = STARTING.read().unwrap_or_else(PoisonError::into_inner);
+    spawn()
+}
+
+/// Copies a program while no test is starting one.
+#[cfg(target_os = "linux")]
+fn copy_program(from: &str, to: &std::path::Path) {
+    let _no_starts = STARTING.write().unwrap_or_else(PoisonError::into_inner);
+    fs::copy(from, to).unwrap();
+}
+
+/// Writes a script and makes it runnable, while no test is starting a program.
+#[cfg(target_os = "linux")]
+fn write_script(path: &std::path::Path, script: &str) {
+    let _no_starts = STARTING.write().unwrap_or_else(PoisonError::into_inner);
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
 
 struct TestServer {
     state: tempfile::TempDir,
@@ -42,11 +70,14 @@ impl TestServer {
         command
             .args(args)
             .env("SHELLKEEP_STATE_DIR", self.state.path())
-            .env("SHELLKEEP_TEST_CONTINUE", self.signal_path());
+            .env("SHELLKEEP_TEST_CONTINUE", self.signal_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(path) = self.search_path() {
             command.env("PATH", path);
         }
-        command.output().expect("run yd")
+        start(|| command.spawn()).expect("run yd").wait_with_output().expect("run yd")
     }
 
     fn run(&self, args: &[&str]) -> String {
@@ -104,7 +135,7 @@ impl Window {
         let mut command = portable_pty::CommandBuilder::new(&server.exe);
         command.args(args);
         command.env("SHELLKEEP_STATE_DIR", server.state.path());
-        let child = pair.slave.spawn_command(command).unwrap();
+        let child = start(|| pair.slave.spawn_command(command)).unwrap();
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
         let output = Arc::new(Mutex::new(Vec::new()));
@@ -291,12 +322,10 @@ fn sessions_of_a_server_that_died_can_be_restored() {
     // A stand-in for Claude that shows its arguments and folder.
     let bin = tempfile::Builder::new().prefix("ttyard-bin-").tempdir().unwrap();
     let claude = bin.path().join("claude");
-    fs::write(
+    write_script(
         &claude,
         "#!/bin/sh\nif [ \"$1\" = agents ]; then echo '[]'; exit 0; fi\necho \"FAKE CLAUDE $* IN $(pwd)\"\nsleep 30\n",
-    )
-    .unwrap();
-    fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
     let project = tempfile::Builder::new().prefix("ttyard-project-").tempdir().unwrap();
     let project = project.path().canonicalize().unwrap();
     let mut server = TestServer::new();
@@ -333,7 +362,7 @@ fn claude_status_comes_from_its_own_config_folder() {
     let config = tempfile::Builder::new().prefix("ttyard-claude-").tempdir().unwrap();
     let claude = bin.path().join("claude");
     // The stand-in registers itself in its config folder, like Claude, and reports itself busy.
-    fs::write(
+    write_script(
         &claude,
         "#!/bin/sh\n\
          if [ \"$1\" = agents ]; then\n\
@@ -342,9 +371,7 @@ fn claude_status_comes_from_its_own_config_folder() {
          fi\n\
          echo $$ > \"$CLAUDE_CONFIG_DIR/pid\"\n\
          while :; do echo working; sleep 0.5; done\n",
-    )
-    .unwrap();
-    fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
     let mut server = TestServer::new();
     server.path = Some(bin.path().to_path_buf());
     let program = format!("CLAUDE_CONFIG_DIR='{}' claude", config.path().display());
@@ -379,14 +406,14 @@ fn kill_server(server: &TestServer) {
 fn clients_keep_working_after_the_binary_is_upgraded() {
     let bin = tempfile::Builder::new().prefix("ttyard-bin-").tempdir().unwrap();
     let exe = bin.path().join("yd");
-    fs::copy(env!("CARGO_BIN_EXE_yd"), &exe).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_yd"), &exe);
     let server = TestServer::with_executable(exe.clone());
     server.run(&["new", "before", "--", "/bin/sh", "-c", "sleep 30"]);
     let mut dashboard = Window::open(&server, &[]);
 
     // Installing a new build renames a new file over the one the server runs from.
     let next = bin.path().join("yd.next");
-    fs::copy(env!("CARGO_BIN_EXE_yd"), &next).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_yd"), &next);
     fs::rename(&next, &exe).unwrap();
 
     let report = "\"$SHELLKEEP_EXE\" report working; sleep 30";
