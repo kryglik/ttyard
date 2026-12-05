@@ -272,7 +272,7 @@ impl Dashboard {
         self.pane = Some(next);
         self.preview = None;
         self.selection.select(Some(index));
-        let first = view::Layout::new(area, self.appearance.design)
+        let first = view::Layout::new(area, self.appearance)
             .map_or(index, |layout| layout.scroll_limit(&self.sessions[..=index]));
         let offset = self.selection.offset().clamp(first, index);
         *self.selection.offset_mut() = offset;
@@ -389,7 +389,7 @@ impl Dashboard {
     }
 
     fn mouse_input(&mut self, event: MouseEvent, area: Rect) -> (Input, bool) {
-        let Some(layout) = view::Layout::new(area, self.appearance.design) else {
+        let Some(layout) = view::Layout::new(area, self.appearance) else {
             return (Input::default(), false);
         };
         if let Some(menu) = &mut self.menu {
@@ -397,7 +397,7 @@ impl Dashboard {
             if let MouseEventKind::Down(MouseButton::Left) = event.kind {
                 let menu_layout = layout.menu();
                 let position = Position::new(event.column, event.row);
-                if let Some((column, index)) = menu_layout.entry_at(position) {
+                if let Some((column, index)) = menu_layout.entry_at(position, &self.appearance) {
                     menu.choose(column, index, &mut self.appearance);
                 } else if !menu_layout.area.contains(position) {
                     self.close_menu(true);
