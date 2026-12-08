@@ -194,8 +194,14 @@ struct Dashboard {
     appearance: appearance::Appearance,
     /// The open appearance menu, which previews each choice on the sidebar.
     menu: Option<appearance::Menu>,
-    /// The session that the mouse holds in the sidebar, by name.
-    dragged: Option<String>,
+    /// The session in the sidebar that the mouse button is down on.
+    held: Option<Held>,
+}
+
+struct Held {
+    name: String,
+    /// Once the session has been dragged to another place, releasing the button no longer opens it.
+    moved: bool,
 }
 
 impl Dashboard {
@@ -209,7 +215,7 @@ impl Dashboard {
             restorable: 0,
             appearance: appearance::Appearance::load(),
             menu: None,
-            dragged: None,
+            held: None,
         };
         dashboard.count_restorable();
         dashboard.refresh()?;
@@ -416,18 +422,26 @@ impl Dashboard {
             }
             return (Input::default(), false);
         }
-        if let Some(name) = &self.dragged {
+        if let Some(mut held) = self.held.take() {
+            let index = self.sessions.iter().position(|session| session.name == held.name);
             match event.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
                     // Only the row counts, so the pointer may stray into the pane.
                     let position = Position::new(layout.sidebar.x, event.row);
-                    let from = self.sessions.iter().position(|session| session.name == *name);
-                    let to = layout.session_at(position, &self.sessions, self.selection.offset());
-                    let moved = from.zip(to).is_some_and(|(from, to)| self.move_session(from, to));
+                    let target = layout.session_at(position, &self.sessions, self.selection.offset());
+                    let moved = index.zip(target).is_some_and(|(from, to)| self.move_session(from, to));
+                    held.moved |= moved;
+                    self.held = Some(held);
                     return (Input::default(), moved);
                 }
-                // The terminal reports plain movement only once the button is up.
-                MouseEventKind::Up(_) | MouseEventKind::Down(_) | MouseEventKind::Moved => self.dragged = None,
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if let Some(index) = index.filter(|_| !held.moved) {
+                        self.open_selected(index, area);
+                    }
+                    return (Input::default(), true);
+                }
+                // The wheel can bring other places into view during a drag.
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.held = Some(held),
                 _ => {}
             }
         }
@@ -445,13 +459,11 @@ impl Dashboard {
         }
         let changed = match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(index) = layout.session_at(position, &self.sessions, self.selection.offset()) {
-                    self.open_selected(index, area);
-                    self.dragged = self.sessions.get(index).map(|session| session.name.clone());
-                    true
-                } else {
-                    false
-                }
+                // Releasing the button opens the session, unless it was dragged.
+                self.held = layout
+                    .session_at(position, &self.sessions, self.selection.offset())
+                    .map(|index| Held { name: self.sessions[index].name.clone(), moved: false });
+                false
             }
             MouseEventKind::ScrollUp => self.scroll_sidebar(-1, &layout),
             MouseEventKind::ScrollDown => self.scroll_sidebar(1, &layout),
@@ -481,9 +493,13 @@ impl Dashboard {
         if from == to || from.max(to) >= self.sessions.len() {
             return false;
         }
+        let selected = self.selection.selected().map(|index| self.sessions[index].name.clone());
         let session = self.sessions.remove(from);
         self.sessions.insert(to, session);
-        self.select(to);
+        // The cursor stays on its session, whichever one moved.
+        if let Some(index) = self.sessions.iter().position(|session| Some(&session.name) == selected.as_ref()) {
+            self.select(index);
+        }
         if let Err(err) = order::save(&self.sessions) {
             self.notice = Some(format!("The new order was not saved: {err:#}"));
         }

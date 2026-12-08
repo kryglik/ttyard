@@ -317,6 +317,33 @@ fn a_mark_stays_until_the_session_is_opened() {
     assert!(!server.run(&["ls"]).contains("MARKED"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_finished_turn_stays_done_until_the_user_responds() {
+    let server = TestServer::new();
+    server.run(&["new", "a", "--", "/bin/sh", "-c", "echo FIRST; sleep 30"]);
+    server.run(&["new", "b", "--", "/bin/sh", "-c", "\"$SHELLKEEP_EXE\" report done; echo SECOND; sleep 30"]);
+    server.wait_for(&["ls"], "Done");
+
+    // Preview the session, open it, scroll it, and go back to the sidebar.
+    let mut dashboard = Window::open(&server, &[]);
+    dashboard.wait_for_output("FIRST");
+    dashboard.press(b"\x1b[B");
+    dashboard.wait_for_output("SECOND");
+    assert!(server.run(&["ls"]).contains("Done"));
+    dashboard.press(b"\r");
+    server.wait_for(&["ls"], "Attached");
+    dashboard.press(b"\x1b[5;2~\x1b[<64;60;5M");
+    thread::sleep(Duration::from_millis(300));
+    dashboard.press(b"\x07");
+    server.wait_for(&["ls"], "Done              Detached");
+
+    dashboard.press(b"\r");
+    server.wait_for(&["ls"], "Attached");
+    dashboard.press(b"x");
+    server.wait_for(&["ls"], "Idle");
+}
+
 /// The names in `yd ls`, from top to bottom.
 #[cfg(unix)]
 fn listed(server: &TestServer) -> Vec<String> {
@@ -355,9 +382,7 @@ fn sessions_can_be_moved_in_the_list() {
     wait_for_order(&server, &["a", "b", "c"]);
 
     // Drag the first session onto the last one. Each takes three rows and a gap, from the third row.
-    dashboard.press(b"\x1b[<0;5;3M");
-    server.wait_for(&["ls"], "Attached");
-    dashboard.press(b"\x1b[<32;5;11M");
+    dashboard.press(b"\x1b[<0;5;3M\x1b[<32;5;11M");
     wait_for_order(&server, &["b", "c", "a"]);
     // The pointer may leave the sidebar, and after the release it holds nothing.
     dashboard.press(b"\x1b[<32;60;7M");
@@ -365,6 +390,11 @@ fn sessions_can_be_moved_in_the_list() {
     dashboard.press(b"\x1b[<0;60;7m\x1b[<32;5;3M");
     thread::sleep(Duration::from_millis(300));
     assert_eq!(listed(&server), ["b", "a", "c"]);
+    // Dragging doesn't open the session. A click does.
+    assert!(!server.run(&["ls"]).contains("Attached"));
+    dashboard.press(b"\x1b[<0;5;11M\x1b[<0;5;11m");
+    let listing = server.wait_for(&["ls"], "Attached");
+    assert!(listing.lines().any(|line| line.starts_with("c ") && line.contains("Attached")), "{listing}");
 
     // New sessions go last, also when they reuse a name.
     server.run(&["close", "b"]);

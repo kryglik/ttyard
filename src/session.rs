@@ -361,7 +361,6 @@ impl Session {
         if let Some(size) = input.size {
             self.resize(size.bounded())?;
         }
-        let opening = view.revision.is_none();
         let mut terminal = self.terminal.lock().unwrap();
         ensure!(!terminal.closed, "session {} was closed", self.name);
         if !input.bytes.is_empty() {
@@ -375,7 +374,8 @@ impl Session {
             }
         }
 
-        if opening || input.acknowledge {
+        // A finished turn stays marked while the user only looks at the session.
+        if input.acknowledge {
             terminal.acknowledge();
         }
         let scrollback = view

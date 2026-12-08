@@ -1161,7 +1161,7 @@ mod tests {
             restorable: 0,
             appearance: Appearance::default(),
             menu: None,
-            dragged: None,
+            held: None,
         };
         *dashboard.selection.offset_mut() = offset;
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
@@ -1194,7 +1194,7 @@ mod tests {
             restorable: 0,
             appearance: Appearance { design, palette },
             menu: None,
-            dragged: None,
+            held: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal.draw(|frame| draw_sidebar(frame, &layout, &mut dashboard)).unwrap();
@@ -1363,7 +1363,7 @@ mod tests {
                     restorable: 0,
                     appearance,
                     menu: None,
-                    dragged: None,
+                    held: None,
                 };
                 let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
                 terminal.draw(|frame| draw_sidebar(frame, &layout, &mut dashboard)).unwrap();
@@ -1447,7 +1447,7 @@ mod tests {
             restorable: 0,
             appearance: Appearance { design: Design::Rail, palette: 2 },
             menu: Some(Menu::new(Appearance::default())),
-            dragged: None,
+            held: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal.draw(|frame| draw(frame, &mut dashboard, false)).unwrap();
