@@ -185,6 +185,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, dashboard: &mut Dashboard, direct_atta
         (true, false, true) => " Ctrl+G Sidebar    Shift+Page Up/Down Scroll".into(),
         (true, false, false) => " Ctrl+G Sidebar".into(),
         (false, _, _) => [
+            format!(" ↑/↓ Preview  Shift+↑/↓ Move  Enter Open  N Shell  C Claude  M Mark{restore}  S Look  X Clean  Q Quit"),
             format!(" ↑/↓ Preview  Enter Open  N Shell  C Claude  M Mark{restore}  S Look  X Clean  Q Quit"),
             format!(" ↑/↓ Preview  Enter Open  N Shell  C Claude  M Mark{restore}  S Look  Q Quit"),
             format!(" ↑↓ Preview  ↵ Open  N New  M Mark{restore}  S Look  Q Quit"),
@@ -1160,6 +1161,7 @@ mod tests {
             restorable: 0,
             appearance: Appearance::default(),
             menu: None,
+            dragged: None,
         };
         *dashboard.selection.offset_mut() = offset;
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
@@ -1192,6 +1194,7 @@ mod tests {
             restorable: 0,
             appearance: Appearance { design, palette },
             menu: None,
+            dragged: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal.draw(|frame| draw_sidebar(frame, &layout, &mut dashboard)).unwrap();
@@ -1360,6 +1363,7 @@ mod tests {
                     restorable: 0,
                     appearance,
                     menu: None,
+                    dragged: None,
                 };
                 let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
                 terminal.draw(|frame| draw_sidebar(frame, &layout, &mut dashboard)).unwrap();
@@ -1443,6 +1447,7 @@ mod tests {
             restorable: 0,
             appearance: Appearance { design: Design::Rail, palette: 2 },
             menu: Some(Menu::new(Appearance::default())),
+            dragged: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal.draw(|frame| draw(frame, &mut dashboard, false)).unwrap();

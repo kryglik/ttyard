@@ -2,6 +2,7 @@ use crate::{
     agents::{AgentProcesses, CLAUDE_CODE, DetectedAgent},
     claude::StatusMonitor,
     ipc::{self, Listener, Stream},
+    order,
     protocol::{self, Connection, Endpoint, Input, Launch, Reply, Request},
     saved::{self, SavedSession},
     session::{Session, View},
@@ -204,7 +205,9 @@ impl Server {
         let mut claude = StatusMonitor::default();
         let mut saved_sessions = Vec::new();
         while !self.stopping.load(Ordering::Acquire) {
-            let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+            let mut sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+            // Saved in the user's order, the sessions also come back in it.
+            order::sort(&mut sessions, |session| &session.name);
             let running: Vec<_> = sessions
                 .iter()
                 .filter_map(|session| {

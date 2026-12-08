@@ -5,6 +5,7 @@ mod view;
 use crate::{
     clean_exited,
     launch,
+    order,
     protocol::{self, ClipboardCopy, Connection, Frame, Input, Reply, Request, ScreenSnapshot, SessionInfo, Size},
     restore,
     saved,
@@ -193,6 +194,8 @@ struct Dashboard {
     appearance: appearance::Appearance,
     /// The open appearance menu, which previews each choice on the sidebar.
     menu: Option<appearance::Menu>,
+    /// The session that the mouse holds in the sidebar, by name.
+    dragged: Option<String>,
 }
 
 impl Dashboard {
@@ -206,6 +209,7 @@ impl Dashboard {
             restorable: 0,
             appearance: appearance::Appearance::load(),
             menu: None,
+            dragged: None,
         };
         dashboard.count_restorable();
         dashboard.refresh()?;
@@ -313,6 +317,12 @@ impl Dashboard {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 'Q') => return true,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
+            KeyCode::Up | KeyCode::Char('K') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.move_session(index, index.saturating_sub(1));
+            }
+            KeyCode::Down | KeyCode::Char('J') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.move_session(index, (index + 1).min(last));
+            }
             KeyCode::Up | KeyCode::Char('k') => self.select(index.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => self.select((index + 1).min(last)),
             KeyCode::Home => self.select(0),
@@ -406,6 +416,21 @@ impl Dashboard {
             }
             return (Input::default(), false);
         }
+        if let Some(name) = &self.dragged {
+            match event.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    // Only the row counts, so the pointer may stray into the pane.
+                    let position = Position::new(layout.sidebar.x, event.row);
+                    let from = self.sessions.iter().position(|session| session.name == *name);
+                    let to = layout.session_at(position, &self.sessions, self.selection.offset());
+                    let moved = from.zip(to).is_some_and(|(from, to)| self.move_session(from, to));
+                    return (Input::default(), moved);
+                }
+                // The terminal reports plain movement only once the button is up.
+                MouseEventKind::Up(_) | MouseEventKind::Down(_) | MouseEventKind::Moved => self.dragged = None,
+                _ => {}
+            }
+        }
         if let Some(pane) = &mut self.pane
             && let Some(input) = pane.mouse.input(event, layout.pane, pane.size, &pane.frame)
         {
@@ -422,6 +447,7 @@ impl Dashboard {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(index) = layout.session_at(position, &self.sessions, self.selection.offset()) {
                     self.open_selected(index, area);
+                    self.dragged = self.sessions.get(index).map(|session| session.name.clone());
                     true
                 } else {
                     false
@@ -447,6 +473,20 @@ impl Dashboard {
             self.select(selected.clamp(offset, offset + visible.saturating_sub(1)));
         }
         *self.selection.offset_mut() = offset;
+        true
+    }
+
+    /// Moves a session to another place in the list. Other windows follow at their next refresh.
+    fn move_session(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from.max(to) >= self.sessions.len() {
+            return false;
+        }
+        let session = self.sessions.remove(from);
+        self.sessions.insert(to, session);
+        self.select(to);
+        if let Err(err) = order::save(&self.sessions) {
+            self.notice = Some(format!("The new order was not saved: {err:#}"));
+        }
         true
     }
 

@@ -269,7 +269,8 @@ fn opening_a_session_in_a_second_window_takes_it_over() {
 
     let mut second = Window::open(&server, &["attach", "shared"]);
     assert!(!first.wait_for_exit().success());
-    assert!(first.output().contains("shared was opened in another window"), "{}", first.output());
+    // The window's last output can arrive just after it exits.
+    first.wait_for_output("shared was opened in another window");
     assert!(second.is_open());
     assert!(server.run(&["ls"]).contains("Attached"));
 
@@ -314,6 +315,103 @@ fn a_mark_stays_until_the_session_is_opened() {
     let _window = Window::open(&server, &["attach", "later"]);
     server.wait_for(&["ls"], "Attached");
     assert!(!server.run(&["ls"]).contains("MARKED"));
+}
+
+/// The names in `yd ls`, from top to bottom.
+#[cfg(unix)]
+fn listed(server: &TestServer) -> Vec<String> {
+    let listing = server.run(&["ls"]);
+    listing.lines().skip(1).filter_map(|line| Some(line.split_whitespace().next()?.to_owned())).collect()
+}
+
+#[cfg(unix)]
+fn wait_for_order(server: &TestServer, names: &[&str]) {
+    let start = Instant::now();
+    while listed(server) != names {
+        assert!(start.elapsed() < Duration::from_secs(8), "expected {names:?}, got {:?}", listed(server));
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_can_be_moved_in_the_list() {
+    let server = TestServer::new();
+    for name in ["c", "a", "b"] {
+        server.run(&["new", name, "--", "/bin/sh", "-c", "sleep 30"]);
+    }
+    assert_eq!(listed(&server), ["a", "b", "c"]);
+
+    // The cursor starts on the first session and stays on it as it moves.
+    let mut dashboard = Window::open(&server, &[]);
+    dashboard.wait_for_output("Shift+↑/↓ Move");
+    dashboard.press(b"\x1b[1;2B");
+    wait_for_order(&server, &["b", "a", "c"]);
+    dashboard.press(b"J");
+    wait_for_order(&server, &["b", "c", "a"]);
+    dashboard.press(b"\x1b[1;2A");
+    wait_for_order(&server, &["b", "a", "c"]);
+    dashboard.press(b"KK");
+    wait_for_order(&server, &["a", "b", "c"]);
+
+    // Drag the first session onto the last one. Each takes three rows and a gap, from the third row.
+    dashboard.press(b"\x1b[<0;5;3M");
+    server.wait_for(&["ls"], "Attached");
+    dashboard.press(b"\x1b[<32;5;11M");
+    wait_for_order(&server, &["b", "c", "a"]);
+    // The pointer may leave the sidebar, and after the release it holds nothing.
+    dashboard.press(b"\x1b[<32;60;7M");
+    wait_for_order(&server, &["b", "a", "c"]);
+    dashboard.press(b"\x1b[<0;60;7m\x1b[<32;5;3M");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(listed(&server), ["b", "a", "c"]);
+
+    // New sessions go last, also when they reuse a name.
+    server.run(&["close", "b"]);
+    server.run(&["new", "b", "--", "/bin/sh", "-c", "sleep 30"]);
+    server.run(&["new", "0", "--", "/bin/sh", "-c", "sleep 30"]);
+    assert_eq!(listed(&server), ["a", "c", "b", "0"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restored_sessions_keep_their_order() {
+    let server = TestServer::new();
+    // TTYard names these, so only their folders tell them apart once they have new names.
+    let folders = ["one", "two", "three"].map(|name| {
+        let folder = server.state.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        folder
+    });
+    for folder in &folders {
+        server.run(&["new", "--cwd", folder.to_str().unwrap(), "--", "/bin/sh", "-c", "pwd; sleep 30"]);
+    }
+    let mut dashboard = Window::open(&server, &[]);
+    dashboard.wait_for_output("Shift+↑/↓ Move");
+    dashboard.press(b"JJ");
+    wait_for_order(&server, &["shell-2", "shell-3", "shell-1"]);
+    let saved = server.state.path().join("sessions.json");
+    let start = Instant::now();
+    loop {
+        let contents = fs::read_to_string(&saved).unwrap_or_default();
+        let places = folders.each_ref().map(|folder| contents.find(&format!("\"{}\"", folder.display())));
+        if let [Some(one), Some(two), Some(three)] = places
+            && two < three
+            && three < one
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8), "the order was not saved: {contents}");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    drop(dashboard);
+    kill_server(&server);
+    server.run(&["restore"]);
+    assert_eq!(listed(&server), ["shell-1", "shell-2", "shell-3"]);
+    server.wait_for(&["peek", "shell-1"], "/two");
+    server.wait_for(&["peek", "shell-2"], "/three");
+    server.wait_for(&["peek", "shell-3"], "/one");
 }
 
 #[cfg(target_os = "linux")]

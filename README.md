@@ -30,6 +30,8 @@ TTYard starts PowerShell by default.
 
 The left sidebar shows sessions and agent status. In the dashboard, press **Ctrl+G** to focus the sidebar while keeping the terminal in view. Use **↑** and **↓** to preview sessions, then press **Enter** to attach and send input. Press **N** to open a shell, **C** for Claude Code, or **Q** to quit from the sidebar.
 
+Press **Shift+↑** or **Shift+↓** in the sidebar to move the selected session up or down the list, or drag a session with the mouse. If your terminal uses those keys itself, press **Shift+K** and **Shift+J** instead. Every window and `yd ls` show the same order, and TTYard remembers it. Until you move a session, the list is sorted by name; after that, new sessions go last.
+
 Press **M** to mark the selected session as one to come back to. The sidebar shows **MARKED** until you open the session.
 
 Press **S** in the sidebar to change how it looks. The menu sets the design and the colors separately, and the sidebar shows each choice as you move through the lists. Use **↑** and **↓** to choose, **←** and **→** to switch between designs and colors, **Enter** to keep the choice, or **Esc** to go back to the previous look. You can also click an entry. There are 17 designs, from Classic to Boxes, Tree, Table and Labeled fields, and 16 color palettes, including Paper and Sand for light terminals, Color-blind safe, Calm, which colors only what needs you, and Terminal, which uses your terminal's own colors. Every session in a design takes the same rows: a session outside git shows *no branch* on its branch line. In every design, the session shown in the pane stands out: it has a highlighted background and a marker at its left, and the sidebar's edge beside it is lit. TTYard remembers your choice.
@@ -74,6 +76,6 @@ TTYard also detects Codex, Gemini CLI, OpenCode, GitHub Copilot CLI, Aider, and 
 
 Sessions and their recent screen history live in memory. They survive client detach and terminal closure, and end if the background server or machine shuts down.
 
-TTYard remembers each running session's folder and program in `~/.local/state/ttyard`. If the server stops with sessions still running, after a crash, logout, or reboot, the dashboard offers **R** to restore them, and `yd restore` does the same. A restored shell starts in the same folder, and the agent you started in it is typed again. Claude comes back in the same conversation with `claude --resume`, with the same `CLAUDE_CONFIG_DIR`. Sessions you close or exit are not restored. On Windows and macOS, restored sessions start in the same folder without the agent.
+TTYard remembers each running session's folder and program in `~/.local/state/ttyard`. If the server stops with sessions still running, after a crash, logout, or reboot, the dashboard offers **R** to restore them, and `yd restore` does the same. Sessions come back in the order you gave them. A restored shell starts in the same folder, and the agent you started in it is typed again. Claude comes back in the same conversation with `claude --resume`, with the same `CLAUDE_CONFIG_DIR`. Sessions you close or exit are not restored. On Windows and macOS, restored sessions start in the same folder without the agent.
 
 After an upgrade, let your existing shells exit, run `yd stop`, then create a session with `yd new` to start the updated server.

@@ -3,6 +3,7 @@ mod claude;
 mod ipc;
 mod legacy_cleanup;
 mod location;
+mod order;
 mod protocol;
 mod saved;
 mod server;
@@ -213,7 +214,19 @@ fn start(launch: Launch) -> Result<String> {
         bail!("unexpected response from the session server");
     };
     let _ = legacy_cleanup::forget(connection.server_id()?, &name);
+    let _ = list_last(&name);
     Ok(name)
+}
+
+/// Once the user has moved sessions, a new one goes last, even if a closed one had its name.
+fn list_last(name: &str) -> Result<()> {
+    if order::is_custom()?
+        && let Some((_, mut sessions)) = session_list()?
+    {
+        sessions.sort_by_key(|session| session.name == name);
+        order::save(&sessions)?;
+    }
+    Ok(())
 }
 
 fn sessions(attached: Option<&str>) -> Result<Vec<SessionInfo>> {
@@ -228,9 +241,10 @@ fn session_list() -> Result<Option<(ServerId, Vec<SessionInfo>)>> {
     let Some(mut connection) = protocol::open(Request::List, false)? else {
         return Ok(None);
     };
-    let Reply::Sessions(sessions) = connection.reply()? else {
+    let Reply::Sessions(mut sessions) = connection.reply()? else {
         bail!("unexpected response from the session server");
     };
+    order::sort(&mut sessions, |session| &session.name);
     Ok(Some((connection.server_id()?, sessions)))
 }
 
