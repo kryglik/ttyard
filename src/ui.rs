@@ -84,6 +84,7 @@ fn run(initial_session: Option<&str>) -> Result<()> {
     let mut poll_pane_at = Instant::now();
     let mut pane_active_at = Instant::now();
     let mut redraw = true;
+    let mut refresh_failed = false;
 
     loop {
         if redraw {
@@ -134,7 +135,15 @@ fn run(initial_session: Option<&str>) -> Result<()> {
         }
 
         if Instant::now() >= refresh {
-            redraw |= dashboard.refresh()?;
+            match dashboard.refresh() {
+                Ok(changed) => {
+                    redraw |= changed;
+                    refresh_failed = false;
+                }
+                // A stopping server drops its clients, and the next refresh finds it gone.
+                Err(_) if !refresh_failed => refresh_failed = true,
+                Err(err) => return Err(err),
+            }
             if dashboard.pane_exited() {
                 dashboard.detach(!direct_attach)?;
                 if direct_attach {

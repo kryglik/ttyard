@@ -86,7 +86,7 @@ pub fn claude_command(mut args: Vec<String>) -> Result<Vec<String>> {
 pub struct AgentProcesses {
     system: Option<System>,
     cwds: HashMap<u32, PathBuf>,
-    commands: HashMap<DetectedAgent, Option<AgentCommand>>,
+    commands: HashMap<DetectedAgent, AgentCommand>,
 }
 
 /// How an agent process was started.
@@ -133,12 +133,14 @@ impl AgentProcesses {
     /// Reads an agent's command once and keeps it while the process runs. Only Linux can read
     /// another process's environment cheaply, so other systems return `None`.
     pub fn command(&mut self, agent: DetectedAgent) -> Option<&AgentCommand> {
-        self.commands.entry(agent).or_insert_with(|| {
-            #[cfg(target_os = "linux")]
-            return procfs::command(agent.pid);
-            #[cfg(not(target_os = "linux"))]
-            None
-        }).as_ref()
+        // A process that is just starting has its name before its arguments, so try again later.
+        #[cfg(target_os = "linux")]
+        if !self.commands.contains_key(&agent)
+            && let Some(command) = procfs::command(agent.pid)
+        {
+            self.commands.insert(agent, command);
+        }
+        self.commands.get(&agent)
     }
 
     /// Forgets the commands of agents that have exited.

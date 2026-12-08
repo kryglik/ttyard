@@ -293,7 +293,7 @@ fn programs_can_copy_to_the_clipboard_of_the_open_window() {
     server.run(&["new", "copier", "--", "/bin/sh", "-c", program]);
     server.wait_for(&["peek", "copier"], "READY");
     let window = Window::open(&server, &["attach", "copier"]);
-    server.wait_for(&["ls"], "Attached");
+    window.wait_for_output("READY");
 
     fs::write(server.signal_path(), []).unwrap();
     window.wait_for_output("\x1b]52;c;bmV3\x07");
