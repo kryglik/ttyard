@@ -1459,7 +1459,7 @@ mod tests {
         assert!(screen.iter().any(|line| line.contains("● Ocean")), "{screen:#?}");
         assert!(screen.iter().any(|line| line.contains("Tinted") && line.contains("Mint")), "{screen:#?}");
         // The lists are longer than the menu, so their headings count where the choice is.
-        assert!(screen[3].contains("Design  3/17") && screen[3].contains("Colors  3/16"), "{screen:#?}");
+        assert!(screen[3].contains("Design  3/17") && screen[3].contains("Colors  3/17"), "{screen:#?}");
 
         let appearance = dashboard.appearance;
         let designs = menu_layout.entry_at(Position::new(menu_layout.area.x + 3, menu_layout.area.y + 6), &appearance);

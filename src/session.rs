@@ -1,5 +1,5 @@
 use crate::{
-    agents, claude, location,
+    agents, agy, claude, location,
     saved::{self, SavedSession},
     protocol::{self, AgentState, ClipboardCopy, Frame, Input, Launch, MouseTracking, ScreenSnapshot, SessionInfo, Size},
 };
@@ -52,7 +52,7 @@ struct Terminal {
     last_output: Option<Instant>,
     detected_agent: Option<agents::DetectedAgent>,
     observed: Option<AgentState>,
-    claude_activity: claude::Activity,
+    activity: claude::Activity,
     screen_checked: Option<Instant>,
     reported: Option<AgentState>,
     exit_code: Option<u32>,
@@ -122,7 +122,7 @@ impl Session {
             last_output: None,
             detected_agent: None,
             observed: None,
-            claude_activity: claude::Activity::default(),
+            activity: claude::Activity::default(),
             screen_checked: None,
             reported: None,
             exit_code: None,
@@ -155,7 +155,7 @@ impl Session {
                     terminal.parser.process(&buffer[..count]);
                     terminal.revision += 1;
                     terminal.last_output = Some(Instant::now());
-                    terminal.update_claude_activity(false, true);
+                    terminal.update_activity(false, true);
                     std::mem::take(&mut terminal.parser.callbacks_mut().response)
                 };
                 if let Some(input) = replies.upgrade().filter(|_| !response.is_empty()) {
@@ -211,11 +211,18 @@ impl Session {
         drop(terminal);
         if self.launch.claude {
             saved.command = saved::resume_args(claude_session);
-        } else if let Some(program) = saved.command.first()
-            && agents::agent_name(program) == Some(agents::CLAUDE_CODE)
-        {
-            saved.command.truncate(1);
-            saved.command.extend(saved::resume_args(claude_session));
+        } else if let Some(program) = saved.command.first() {
+            match agents::agent_name(program) {
+                Some(agents::CLAUDE_CODE) => {
+                    saved.command.truncate(1);
+                    saved.command.extend(saved::resume_args(claude_session));
+                }
+                Some(agents::ANTIGRAVITY) => {
+                    saved.command.truncate(1);
+                    saved.command.push("--continue".into());
+                }
+                _ => {}
+            }
         }
         // Remember the last program after it exits too: shutting down can stop it before the server.
         let mut last = self.typed.lock().unwrap();
@@ -235,8 +242,8 @@ impl Session {
             format!("Exited ({code})")
         } else if let Some(state) = terminal.reported {
             state.label().to_string()
-        } else if terminal.detected_agent.is_some_and(|agent| agent.name == agents::CLAUDE_CODE) {
-            terminal.claude_activity.state()
+        } else if terminal.tracks_activity() {
+            terminal.activity.state()
                 .map_or("Running", AgentState::label)
                 .into()
         } else if agent.is_none() {
@@ -287,11 +294,11 @@ impl Session {
         let agent_changed = terminal.detected_agent != agent;
         let status_changed = agent_changed || terminal.observed != state;
         if agent_changed {
-            terminal.claude_activity = claude::Activity::default();
+            terminal.activity = claude::Activity::default();
         }
         terminal.detected_agent = agent;
         terminal.observed = state;
-        terminal.update_claude_activity(status_changed, false);
+        terminal.update_activity(status_changed, false);
     }
 
     pub fn refresh_location(&self, process_cwd: Option<&Path>) {
@@ -426,35 +433,56 @@ impl Session {
 }
 
 impl Terminal {
-    fn update_claude_activity(&mut self, status_changed: bool, from_output: bool) {
-        if self.reported.is_some()
-            || !self.detected_agent.is_some_and(|agent| agent.name == agents::CLAUDE_CODE)
-        {
+    fn tracks_activity(&self) -> bool {
+        self.detected_agent
+            .is_some_and(|agent| matches!(agent.name, agents::CLAUDE_CODE | agents::ANTIGRAVITY))
+    }
+
+    fn update_activity(&mut self, status_changed: bool, from_output: bool) {
+        if self.reported.is_some() {
             return;
         }
-        let state = match self.observed {
-            None | Some(AgentState::Idle) => {
+        let Some(agent) = self.detected_agent else {
+            return;
+        };
+        let state = match agent.name {
+            agents::CLAUDE_CODE => match self.observed {
+                None | Some(AgentState::Idle) => {
+                    if from_output && self.screen_checked.is_some_and(|at| at.elapsed() < SCREEN_CHECK_INTERVAL) {
+                        return;
+                    }
+                    self.screen_checked = Some(Instant::now());
+                    let cue = claude::screen_state(self.parser.screen());
+                    // A turn can start between queries, so an unchanged idle sample needs a screen cue.
+                    if self.observed.is_some() && !status_changed && cue.is_none() {
+                        return;
+                    }
+                    cue.or(self.observed)
+                }
+                state => state,
+            },
+            agents::ANTIGRAVITY => {
                 if from_output && self.screen_checked.is_some_and(|at| at.elapsed() < SCREEN_CHECK_INTERVAL) {
                     return;
                 }
                 self.screen_checked = Some(Instant::now());
-                let cue = claude::screen_state(self.parser.screen());
-                // A turn can start between queries, so an unchanged idle sample needs a screen cue.
-                if self.observed.is_some() && !status_changed && cue.is_none() {
+                let cue = agy::screen_state(self.parser.screen());
+                // Ignore partial redraw frames while streaming output.
+                if from_output && cue.is_none() {
                     return;
                 }
-                cue.or(self.observed)
+                cue
             }
-            state => state,
+            _ => return,
         };
-        self.claude_activity.observe(state);
+        self.activity.observe(state);
     }
 
     fn acknowledge(&mut self) {
         if self.reported == Some(AgentState::Done) {
             self.reported = Some(AgentState::Idle);
         }
-        self.claude_activity.acknowledge();
+        self.activity.acknowledge();
     }
 }
 

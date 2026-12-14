@@ -133,25 +133,41 @@ fn dir() -> Result<PathBuf> {
     Ok(base.context("could not locate your user state directory")?.join("ttyard"))
 }
 
-/// The shell line that starts an agent again. Claude comes back in the same conversation when its
-/// id is known, and otherwise in the latest one in the folder.
-pub fn typed_command(argv: &[String], claude: bool, claude_config_dir: Option<&str>, claude_session: Option<&str>) -> Option<String> {
+/// The shell line that starts an agent again. Claude and Antigravity come back in their
+/// conversations (`--resume` or `--continue`).
+pub fn typed_command(
+    argv: &[String],
+    agent: &str,
+    claude_config_dir: Option<&str>,
+    claude_session: Option<&str>,
+) -> Option<String> {
     if argv.is_empty() {
         return None;
     }
-    if !claude {
-        return Some(argv.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" "));
+    match agent {
+        agents::CLAUDE_CODE => {
+            let mut words = Vec::new();
+            if let Some(dir) = claude_config_dir {
+                words.push(format!("CLAUDE_CONFIG_DIR={}", quote(dir)));
+            }
+            // Keep the program, and the script for a Node install or a wrapper script. Other arguments
+            // could repeat a prompt, so only the conversation comes back.
+            let length = argv.iter().position(|word| is_claude_program(word)).map_or(1, |index| index + 1);
+            words.extend(argv.iter().take(length).map(|word| quote(word)));
+            words.extend(resume_args(claude_session).iter().map(|word| quote(word)));
+            Some(words.join(" "))
+        }
+        agents::ANTIGRAVITY => {
+            let length = argv
+                .iter()
+                .position(|word| agents::agent_name(word) == Some(agents::ANTIGRAVITY))
+                .map_or(1, |index| index + 1);
+            let mut words: Vec<_> = argv.iter().take(length).map(|word| quote(word)).collect();
+            words.push("--continue".into());
+            Some(words.join(" "))
+        }
+        _ => Some(argv.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ")),
     }
-    let mut words = Vec::new();
-    if let Some(dir) = claude_config_dir {
-        words.push(format!("CLAUDE_CONFIG_DIR={}", quote(dir)));
-    }
-    // Keep the program, and the script for a Node install or a wrapper script. Other arguments
-    // could repeat a prompt, so only the conversation comes back.
-    let length = argv.iter().position(|word| is_claude_program(word)).map_or(1, |index| index + 1);
-    words.extend(argv.iter().take(length).map(|word| quote(word)));
-    words.extend(resume_args(claude_session).iter().map(|word| quote(word)));
-    Some(words.join(" "))
 }
 
 fn is_claude_program(word: &str) -> bool {
@@ -190,20 +206,28 @@ mod tests {
     fn claude_comes_back_in_the_same_conversation() {
         let argv = words(&["claude", "-c", "--model", "opus"]);
         assert_eq!(
-            typed_command(&argv, true, Some("/home/me/.claude work"), Some("1b2c")).unwrap(),
+            typed_command(&argv, agents::CLAUDE_CODE, Some("/home/me/.claude work"), Some("1b2c")).unwrap(),
             "CLAUDE_CONFIG_DIR='/home/me/.claude work' claude --resume 1b2c"
         );
-        assert_eq!(typed_command(&argv, true, None, None).unwrap(), "claude --continue");
+        assert_eq!(typed_command(&argv, agents::CLAUDE_CODE, None, None).unwrap(), "claude --continue");
         let node = words(&["node", "/opt/claude/cli.js", "fix it"]);
-        assert_eq!(typed_command(&node, true, None, None).unwrap(), "node /opt/claude/cli.js --continue");
+        assert_eq!(typed_command(&node, agents::CLAUDE_CODE, None, None).unwrap(), "node /opt/claude/cli.js --continue");
         let script = words(&["/bin/sh", "/home/me/bin/claude", "-c"]);
-        assert_eq!(typed_command(&script, true, None, None).unwrap(), "/bin/sh /home/me/bin/claude --continue");
+        assert_eq!(typed_command(&script, agents::CLAUDE_CODE, None, None).unwrap(), "/bin/sh /home/me/bin/claude --continue");
+    }
+
+    #[test]
+    fn antigravity_comes_back_with_continue() {
+        let argv = words(&["agy", "-i", "fix it"]);
+        assert_eq!(typed_command(&argv, agents::ANTIGRAVITY, None, None).unwrap(), "agy --continue");
+        let script = words(&["/bin/sh", "/home/me/bin/agy", "--model", "pro"]);
+        assert_eq!(typed_command(&script, agents::ANTIGRAVITY, None, None).unwrap(), "/bin/sh /home/me/bin/agy --continue");
     }
 
     #[test]
     fn other_programs_start_with_the_same_arguments() {
         let argv = words(&["codex", "--full-auto", "it's ok", "~"]);
-        assert_eq!(typed_command(&argv, false, None, None).unwrap(), r"codex --full-auto 'it'\''s ok' '~'");
-        assert_eq!(typed_command(&[], true, None, None), None);
+        assert_eq!(typed_command(&argv, "Codex", None, None).unwrap(), r"codex --full-auto 'it'\''s ok' '~'");
+        assert_eq!(typed_command(&[], agents::CLAUDE_CODE, None, None), None);
     }
 }

@@ -155,7 +155,7 @@ const fn rgb(red: u8, green: u8, blue: u8) -> Color {
     Color::Rgb(red, green, blue)
 }
 
-pub const PALETTES: [Palette; 16] = [
+pub const PALETTES: [Palette; 17] = [
     Palette {
         key: "slate",
         name: "Slate",
@@ -365,6 +365,27 @@ pub const PALETTES: [Palette; 16] = [
         error: rgb(255, 104, 70),
         marked: rgb(255, 152, 192),
         marked_ink: rgb(40, 14, 24),
+    },
+    Palette {
+        key: "cga",
+        name: "CGA",
+        description: "Cyan, pink and white on black, like a classic CGA monitor.",
+        background: rgb(0, 0, 0),
+        text: rgb(255, 255, 255),
+        secondary: rgb(170, 170, 170),
+        dim: rgb(0, 170, 170),
+        faint: rgb(170, 0, 170),
+        divider: rgb(170, 0, 170),
+        rule: rgb(72, 0, 72),
+        selected: rgb(102, 0, 102),
+        card: rgb(22, 12, 26),
+        accent: rgb(85, 255, 255),
+        working: rgb(85, 255, 255),
+        waiting: rgb(255, 85, 255),
+        done: rgb(255, 85, 85),
+        error: rgb(255, 85, 85),
+        marked: rgb(255, 255, 85),
+        marked_ink: rgb(0, 0, 0),
     },
     Palette {
         key: "paper",

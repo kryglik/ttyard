@@ -509,6 +509,60 @@ fn claude_status_comes_from_its_own_config_folder() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn agy_status_follows_its_terminal_screen_and_restores_with_continue() {
+    let bin = tempfile::Builder::new().prefix("ttyard-bin-").tempdir().unwrap();
+    let agy = bin.path().join("agy");
+    write_script(
+        &agy,
+        "#!/bin/sh\n\
+         if [ \"$1\" = --continue ]; then\n\
+           echo \"RESTORED AGY $*\"\n\
+           sleep 30\n\
+         fi\n\
+         printf '\\033[2J\\033[H⣻  Working on task... 2s\\r\\n──────────\\r\\n>\\r\\n──────────\\r\\nesc to cancel\\r\\n'\n\
+         while [ ! -f \"$SHELLKEEP_TEST_CONTINUE.wait\" ]; do sleep 0.05; done\n\
+         printf '\\033[2J\\033[HDo you want to proceed?\\r\\n> Allow once\\r\\n  Deny\\r\\n'\n\
+         while [ ! -f \"$SHELLKEEP_TEST_CONTINUE.done\" ]; do sleep 0.05; done\n\
+         printf '\\033[2J\\033[HAll set.\\r\\n──────────\\r\\n>\\r\\n──────────\\r\\n? for shortcuts\\r\\n'\n\
+         sleep 30\n",
+    );
+    let mut server = TestServer::new();
+    server.path = Some(bin.path().to_path_buf());
+    server.run(&["new", "antigrav", "--", "/bin/sh"]);
+    let mut window = Window::open(&server, &["attach", "antigrav"]);
+    server.wait_for(&["ls"], "Attached");
+    window.press(b"agy -i 'hello'\r");
+
+    let working = server.wait_for(&["ls"], "Working");
+    assert!(working.lines().any(|line| line.starts_with("antigrav") && line.contains("Antigravity")), "{working}");
+
+    fs::write(server.state.path().join("continue.wait"), []).unwrap();
+    let waiting = server.wait_for(&["ls"], "Waiting for you");
+    assert!(waiting.lines().any(|line| line.starts_with("antigrav") && line.contains("Antigravity")), "{waiting}");
+
+    fs::write(server.state.path().join("continue.done"), []).unwrap();
+    let done = server.wait_for(&["ls"], "Done");
+    assert!(done.lines().any(|line| line.starts_with("antigrav") && line.contains("Antigravity")), "{done}");
+
+    // Typing acknowledges DONE -> Idle.
+    window.press(b"x");
+    server.wait_for(&["ls"], "Idle");
+
+    // Restoring after an unexpected server stop runs `agy --continue`.
+    let saved = server.state.path().join("sessions.json");
+    let start = Instant::now();
+    while !fs::read_to_string(&saved).unwrap_or_default().contains("agy --continue") {
+        assert!(start.elapsed() < Duration::from_secs(8), "agy restore command was not saved");
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(window);
+    kill_server(&server);
+    server.run(&["restore"]);
+    server.wait_for(&["peek", "antigrav"], "RESTORED AGY --continue");
+}
+
+#[cfg(target_os = "linux")]
 fn kill_server(server: &TestServer) {
     let marker = format!("SHELLKEEP_STATE_DIR={}", server.state.path().display());
     let pid = fs::read_dir("/proc")

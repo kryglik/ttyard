@@ -1,4 +1,5 @@
 mod agents;
+mod agy;
 mod claude;
 mod ipc;
 mod legacy_cleanup;

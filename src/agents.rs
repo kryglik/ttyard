@@ -8,6 +8,7 @@ use std::{
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const CLAUDE_CODE: &str = "Claude Code";
+pub const ANTIGRAVITY: &str = "Antigravity";
 
 pub fn agent_name(command: &str) -> Option<&'static str> {
     let mut components = command.rsplit(['/', '\\']);
@@ -18,6 +19,7 @@ pub fn agent_name(command: &str) -> Option<&'static str> {
         .map_or(name.as_str(), |(stem, _)| stem);
     match stem {
         "claude" | "claude-code" => Some(CLAUDE_CODE),
+        "agy" | "antigravity" | "antigravity-cli" => Some(ANTIGRAVITY),
         "codex" => Some("Codex"),
         "gemini" | "gemini-cli" => Some("Gemini CLI"),
         "opencode" => Some("OpenCode"),
@@ -390,6 +392,14 @@ mod tests {
         );
         assert_eq!(agent_name("/tools/other/versions/2.1.330"), None);
         assert_eq!(agent_name("/tools/claude/versions/helper"), None);
+    }
+
+    #[test]
+    fn recognizes_antigravity_cli_names() {
+        assert_eq!(agent_name("agy"), Some("Antigravity"));
+        assert_eq!(agent_name("/home/user/.local/bin/agy"), Some("Antigravity"));
+        assert_eq!(agent_name(r"C:\Users\User\.local\bin\agy.exe"), Some("Antigravity"));
+        assert_eq!(agent_name("antigravity-cli"), Some("Antigravity"));
     }
 
     #[cfg(target_os = "linux")]

@@ -271,9 +271,8 @@ fn saved_session(
     let Some(agent) = agent.filter(|agent| agent.pid != root) else {
         return session.saved(None, conversation);
     };
-    let is_claude = agent.name == CLAUDE_CODE;
     let typed = processes.command(agent).and_then(|command| {
-        saved::typed_command(&command.argv, is_claude, command.claude_config_dir.as_deref(), conversation)
+        saved::typed_command(&command.argv, agent.name, command.claude_config_dir.as_deref(), conversation)
     });
     session.saved(typed, None)
 }
