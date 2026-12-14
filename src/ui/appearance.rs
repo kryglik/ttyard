@@ -382,7 +382,7 @@ pub const PALETTES: [Palette; 17] = [
         accent: rgb(85, 255, 255),
         working: rgb(85, 255, 255),
         waiting: rgb(255, 85, 255),
-        done: rgb(255, 85, 85),
+        done: rgb(85, 255, 85),
         error: rgb(255, 85, 85),
         marked: rgb(255, 255, 85),
         marked_ink: rgb(0, 0, 0),
