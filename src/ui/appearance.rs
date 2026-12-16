@@ -377,7 +377,7 @@ pub const PALETTES: [Palette; 17] = [
         faint: rgb(170, 0, 170),
         divider: rgb(170, 0, 170),
         rule: rgb(72, 0, 72),
-        selected: rgb(102, 0, 102),
+        selected: rgb(58, 30, 58),
         card: rgb(22, 12, 26),
         accent: rgb(85, 255, 255),
         working: rgb(255, 85, 255),
